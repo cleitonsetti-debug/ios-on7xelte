@@ -1,0 +1,41 @@
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 60c2ffa..3407e99 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -448,8 +448,8 @@ SweetHIDTouch::start(IOService *provider)
+ 		fLogicalH = 2560;
+ 	}
+ #elif defined(ARM64_BOARD_CONFIG_A5XELTE)
+-	fPanelW = fLogicalW = 1080;
+-	fPanelH = fLogicalH = 1920;
++	fPanelW = fLogicalW = 720;	/* Galaxy M10 panel */
++	fPanelH = fLogicalH = 1520;
+ #else
+ 	fPanelW = 1080;
+ 	fPanelH = 2400;
+diff --git a/pexpert/pexpert/arm64/A5XELTE.h b/pexpert/pexpert/arm64/A5XELTE.h
+index 15f3d10..5f1128b 100644
+--- a/pexpert/pexpert/arm64/A5XELTE.h
++++ b/pexpert/pexpert/arm64/A5XELTE.h
+@@ -31,13 +31,16 @@
+ #else
+ /* Exynos7870/7580: logical 0..3 = MPIDR 0..3 (boot cluster), 4..7 = MPIDR 0x100..0x103. */
+ #define SWEET_SMP_MAX_CPUS            8
++/* Galaxy M10 (SM-M105M, m10lte): same Exynos7870 scanout address as the J7 Prime, but a
++ * 720x1520 panel (6.22 inches, about 270 dpi). U-Boot chain-loads the loader. */
++#define M10LTE                        1
+ #define A5XELTE_FB_PA                 0x67000000
+-#define A5XELTE_FB_WIDTH              1080
+-#define A5XELTE_FB_HEIGHT             1920
+-#define A5XELTE_FB_STRIDE             4320
+-#define A5XELTE_FB_BLOCKS             5
++#define A5XELTE_FB_WIDTH              720
++#define A5XELTE_FB_HEIGHT             1520
++#define A5XELTE_FB_STRIDE             2880
++#define A5XELTE_FB_BLOCKS             3
+ #define A5XELTE_FB_TEXT_SCALE         2
+-#define A5XELTE_FB_DOT_PITCH          424   /* 1080 pixels across 5.2 inches */
++#define A5XELTE_FB_DOT_PITCH          270   /* 720 pixels across 2.67 inches */
+ #define A5XELTE_MARKER_PA             0x469ff100
+ #define A5XELTE_BOOT_MPIDR            0x0
+ #endif

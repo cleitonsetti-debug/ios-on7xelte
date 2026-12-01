@@ -1,0 +1,138 @@
+name: m10-boot
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_run_id:
+        description: "Run id of an xnu workflow run built with machine_config A5XELTE (the number in its URL)"
+        required: true
+      cmdline:
+        description: "XNU boot-args. Galaxy M10: j7hw=1 selects the Exynos7870 keys (same GPA pins as the J7 Prime), j7touch=0 keeps the J7 touch driver off I2C1 (the M10 backlight bus), j7fg=0 keeps the S2MU004 gauge code off the M10's S2MU005"
+        default: "debug=0xc serial=3 cpus=1 keepsyms=1 -noprogress j7hw=1 j7touch=0 j7fg=0"
+      board:
+        description: "iPhone identity of the iOS root this boot image goes with (must match the ios-root run you flashed)"
+        type: choice
+        options: [d21ap, d22ap]
+        default: d21ap
+      ios_version:
+        description: "iOS version of the IPSW the device tree /product node is taken from"
+        default: "16.7.16"
+      iphone8:
+        description: "Internal resolution: render an iPhone 8 screen (750x1334 @2x) and scale it to the panel (needs the kernel built with 0315). Adds sweetfb_scale=1 sweetfb_lw=750 sweetfb_lh=1334 to the boot args."
+        type: boolean
+        default: false
+      iphone8plus:
+        description: "Internal resolution: render an iPhone 8 Plus screen (1242x2208 @3x) and shrink it to the 1080x1920 panel (needs 0334). Boot args: sweetfb_scale=1 sweetfb_lw=1242 sweetfb_lh=2208."
+        type: boolean
+        default: false
+
+# Downloading the xnu run's artifact (run-id) uses the workflow token; in a private repository that
+# needs actions: read (the repository's default token permissions do not include it).
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  boot:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          # The hosted runner's Azure Ubuntu mirror drops DNS intermittently, and a failed apt run
+          # used to throw away an already-built kernel.  Retry instead of failing the image.
+          for attempt in 1 2 3 4 5; do
+            if sudo apt-get -o Acquire::Retries=5 update &&
+               sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+                 gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu; then
+              aarch64-linux-gnu-gcc --version | head -1
+              exit 0
+            fi
+            echo "apt attempt $attempt failed; retrying in 30 s"
+            sleep 30
+          done
+          echo "::error::could not install the aarch64 toolchain"
+          exit 1
+      - name: Kernel from the xnu run
+        uses: actions/download-artifact@v4
+        with:
+          name: xnu-kernel
+          path: kernel
+          run-id: ${{ inputs.kernel_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Loader
+        run: |
+          CC=aarch64-linux-gnu-gcc LD=aarch64-linux-gnu-ld OBJCOPY=aarch64-linux-gnu-objcopy \
+            sh shim/m10lte/build-xnu-boot.sh
+      - name: Fetch the iPhone device tree (the ADT /product node)
+        run: |
+          set -euo pipefail
+          # MobileGestalt reads the model name, device class and artwork from /product. Without it
+          # Settings says "iPad" and General > About shows a blank model.
+          # The node is Apple data and ends up in the uploaded ADT: only do it in a private repo.
+          if [ "${{ github.event.repository.private }}" != "true" ]; then
+            echo "::warning::public repository: not fetching Apple's /product node (blank model name in Settings)"
+            exit 0
+          fi
+          board="${{ inputs.board || 'd21ap' }}"
+          case "$board" in d21ap) dev='iPhone10,2';; d22ap) dev='iPhone10,3';; *) echo "unknown board $board"; exit 1;; esac
+          mkdir -p research/ipsw-x ipsw
+          url=$(curl -sf "https://api.ipsw.me/v4/device/$dev?type=ipsw" | python3 -c "
+          import json, sys
+          fw = [f for f in json.load(sys.stdin)['firmwares'] if f['version'] == '${{ inputs.ios_version || '16.7.16' }}']
+          print(fw[0]['url'])")
+          echo "IPSW: $url"
+          python3 tools/remotezip.py "$url" BuildManifest.plist ipsw
+          path=$(python3 - ipsw/BuildManifest.plist "$board" <<'PY'
+          import plistlib, sys
+          m = plistlib.load(open(sys.argv[1], 'rb'))
+          ident = next(i for i in m['BuildIdentities']
+                       if i['Info']['DeviceClass'].lower() == sys.argv[2]
+                       and 'Erase' in i['Info'].get('Variant', ''))
+          print(ident['Manifest']['DeviceTree']['Info']['Path'])
+          PY
+          )
+          python3 tools/remotezip.py "$url" "$path" ipsw
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet pyimg4
+          "$RUNNER_TEMP/venv/bin/pyimg4" im4p extract -i "ipsw/$path" -o "research/ipsw-x/$board.adt"
+          ls -l "research/ipsw-x/$board.adt"
+      - name: ADT, embedded payload and U-Boot image
+        run: |
+          set -euxo pipefail
+          mkdir -p out
+          ls -l kernel
+          cmdline="${{ inputs.cmdline }}"
+          iphone8=""
+          if [ "${{ inputs.iphone8plus }}" = "true" ]; then
+            iphone8="--iphone8plus"
+            cmdline="$cmdline sweetfb_scale=1 sweetfb_lw=1242 sweetfb_lh=2208"
+          elif [ "${{ inputs.iphone8 }}" = "true" ]; then
+            iphone8="--iphone8"
+            cmdline="$cmdline sweetfb_scale=1 sweetfb_lw=750 sweetfb_lh=1334"
+          fi
+          python3 tools/mkadt_m10lte.py out/m10lte.adt --board "${{ inputs.board || 'd21ap' }}" $iphone8
+          python3 tools/mkpayload.py kernel/kernel.development.a5xelte out/m10lte.adt out/payload.bin --cmdline "$cmdline"
+          # The M10 U-Boot boots this arm64 Image directly (booti), so no Samsung DTBH/boot.img wrapper.
+          python3 tools/mkembeddedkernel.py shim/m10lte/outxnu/Image out/payload.bin out/hakios-m10.img
+          stat -c '%n %s bytes' shim/m10lte/outxnu/Image out/payload.bin out/hakios-m10.img
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+          p = Path('out/hakios-m10.img').read_bytes()
+          assert p[56:60] == b'ARMd'
+          assert p[0x2000:0x2008] == b'J7XNPAY1'
+          payload_len = struct.unpack_from('<Q', p, 0x2008)[0]
+          assert payload_len == len(Path('out/payload.bin').read_bytes())
+          assert struct.unpack_from('<Q', p, 16)[0] > len(p)
+          # Loaded by U-Boot at 0x50000000: the whole image must stay below the XNU window at 0x80000000.
+          assert 0x50000000 + struct.unpack_from('<Q', p, 16)[0] < 0x67000000
+          print(f'M10 image OK; payload={payload_len} bytes; image_size={struct.unpack_from("<Q", p, 16)[0]}')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m10-xnu-boot
+          path: |
+            out/hakios-m10.img
+            out/m10lte.adt
+            out/payload.bin
