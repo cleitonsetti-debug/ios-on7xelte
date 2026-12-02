@@ -52,3 +52,34 @@ Power/Volume, Home pin neither checked nor reported) and samples only the key pi
 boot-args also force `j7keys_layout=1`. Expect `J7 KEYS: using GPA0=0x40 GPA1=0x60 GPA2=0x80`
 and `J7 KEYS: key=N down=1/0` lines when the buttons are pressed (0 Power, 1 Vol+, 2 Vol-).
 
+## Root as a file inside postmarketOS (emmcroot=FILE, patch 0902)
+
+postmarketOS owns USERDATA (p26, LBA 6782976, 54280192 sectors): `loop0` maps the whole partition
+(offset 0), `loop0p1` is pmOS_boot (vfat, start 2048) and `loop0p2` pmOS_root (ext4, 4 KiB
+blocks, start 999424). The Android SYSTEM partition (2448 MiB) is too small for the ~9 GiB iOS root, so
+the root volume is a file of the postmarketOS root file system:
+
+- `tools/m10-ios-root.py write FILE < volume.img` writes a 64 KiB header area plus the raw HFS+/HFSX
+  volume through the file system; `finalize FILE` gets the extents with FIEMAP (no unwritten, delalloc
+  or encoded extents), turns them into absolute eMMC sectors (loop0p2 start + loop offset + USERDATA
+  start), checks them against the GPT USERDATA entry, writes the header (magic `M10IOSF1`, CRCs,
+  extent list), re-reads the extents, compares the file with the raw `/dev/mmcblk0` sectors and sets
+  the immutable flag (`unlock` removes it). It prints `EMMCFILE=<first sector>`.
+- XNU: `rd=emmcroot0 emmcroot=FILE emmcfile=<first sector>`. The driver re-checks the GPT, both CRCs,
+  that the extents cover the file exactly, stay inside USERDATA and do not overlap, and that the
+  header was made for the same USERDATA range. The root device is the file minus the header.
+  `emmcwrite` does not apply; writes need `emmcfilewrite=1` and an HFS+ volume header, and every
+  written sector is checked again against the extent list (never the header).
+- `tools/m10-ios-root.py bootargs /boot/hakios-m10.img '...'` rewrites the payload's cmdline[608]
+  (SWEETXNU at 0x2010, field +0x48) in place, keeping `hakios-m10.img.antes`.
+
+Tested off-device: a GPT disk image with a pmOS-style USERDATA, a real ext4 with the tool's FIEMAP
+path, and the driver code compiled against a disk-file backend: full reads match, header and
+non-file sectors refuse writes, writes land only in the file's blocks, e2fsck is clean afterwards
+and the file shows the writes; a synthetic 776-extent file reads back exactly; overlapping,
+out-of-partition, bad-CRC, wrong-partition and short extent lists are rejected (root device size 0).
+
+First on-device step: a 32 MiB empty journaled HFSX (`M10TEST`, mkfs.hfsplus -s -J), read-only.
+Expect `A5XELTE eMMC: FILE root at sector N: ... read-only`, `BSD root: emmcroot0`, the HFS mount,
+then the panic for the missing /sbin/launchd.
+

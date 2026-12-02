@@ -1,0 +1,300 @@
+diff --git a/bsd/dev/a5xelte_emmc.c b/bsd/dev/a5xelte_emmc.c
+index c8f4275..fc9b4e7 100644
+--- a/bsd/dev/a5xelte_emmc.c
++++ b/bsd/dev/a5xelte_emmc.c
+@@ -5,6 +5,17 @@
+  * its clocks and pads. Do not reset that state. Root writes require
+  * emmcroot=USERDATA and emmcwrite=1. An opt-in console log uses only the
+  * first 4 MiB + 512 bytes of the GPT-verified SYSTEM partition.
++ *
++ * emmcroot=FILE (Galaxy M10): the root is one file of the Linux file system
++ * that lives on USERDATA (postmarketOS stays installed). emmcfile=<sector>
++ * is the absolute eMMC sector of the file's first byte. The file starts with
++ * a 64 KiB header written on Linux (tools/m10-ios-root.py): magic M10IOSF1,
++ * CRCs and the file's extents as absolute eMMC sectors. Every extent must lie
++ * inside the GPT USERDATA entry and none may overlap; the root device is the
++ * file minus that header. Writes need emmcfilewrite=1 (emmcwrite is ignored
++ * here), an HFS+/HFSX volume header in the file, and every written sector is
++ * checked against the extent list again, so nothing outside the file's own
++ * blocks (and not its header) can be written.
+  * The host register map and FIFO width rules follow the working downstream
+  * dw_mmc / dw_mmc-exynos driver for the SM-A510F.
+  */
+@@ -386,6 +397,76 @@ emmc_read_sectors(uint32_t lba, uint32_t nsect, uint8_t *out)
+ 	return 0;
+ }
+ 
++/* emmcroot=FILE state (see the comment at the top). */
++#define EMMC_FILE_HDR_SECTORS 128u
++#define EMMC_FILE_HDR_BYTES   (EMMC_FILE_HDR_SECTORS * 512u)
++#define EMMC_FILE_EXT_OFF     0x40u
++#define EMMC_FILE_MAX_EXTENTS ((EMMC_FILE_HDR_BYTES - EMMC_FILE_EXT_OFF) / 16u)
++struct emmc_file_extent {
++	uint32_t logical;       /* first sector inside the file */
++	uint32_t physical;      /* absolute eMMC sector */
++	uint32_t count;         /* sectors */
++	uint32_t reserved;
++};
++static bool emmc_file_mode;
++static uint32_t emmc_file_nextents;
++static uint64_t emmc_part_first, emmc_part_nsectors; /* GPT USERDATA in FILE mode */
++static uint8_t emmc_file_hdr[EMMC_FILE_HDR_BYTES] __attribute__((aligned(16)));
++static struct emmc_file_extent emmc_file_ext[EMMC_FILE_MAX_EXTENTS];
++
++/* Root-device sector -> absolute eMMC sector and the number of sectors that
++ * follow it contiguously on the card. */
++static int
++emmc_map_sector(uint64_t devsec, uint32_t *lba, uint32_t *contig)
++{
++	if (devsec >= emmc_nsectors) {
++		return EINVAL;
++	}
++	if (!emmc_file_mode) {
++		uint64_t left = emmc_nsectors - devsec;
++		if (emmc_first_lba + devsec > UINT32_MAX) {
++			return EINVAL;
++		}
++		*lba = (uint32_t)(emmc_first_lba + devsec);
++		*contig = left > UINT32_MAX ? UINT32_MAX : (uint32_t)left;
++		return 0;
++	}
++	uint64_t logical = devsec + EMMC_FILE_HDR_SECTORS;
++	uint32_t lo = 0, hi = emmc_file_nextents;
++	while (lo < hi) {
++		uint32_t mid = lo + (hi - lo) / 2u;
++		const struct emmc_file_extent *e = &emmc_file_ext[mid];
++		if (logical < e->logical) {
++			hi = mid;
++		} else if (logical - e->logical >= e->count) {
++			lo = mid + 1u;
++		} else {
++			uint32_t into = (uint32_t)(logical - e->logical);
++			*lba = e->physical + into;
++			*contig = e->count - into;
++			return 0;
++		}
++	}
++	return EIO;
++}
++
++/* Second, independent check for every FILE-mode write: the sector must be one
++ * of the file's own data sectors (not its header). */
++static bool
++emmc_file_lba_writable(uint64_t lba)
++{
++	if (lba < emmc_part_first || lba - emmc_part_first >= emmc_part_nsectors) {
++		return false;
++	}
++	for (uint32_t i = 0; i < emmc_file_nextents; i++) {
++		const struct emmc_file_extent *e = &emmc_file_ext[i];
++		if (lba >= e->physical && lba - e->physical < e->count) {
++			return e->logical + (lba - e->physical) >= EMMC_FILE_HDR_SECTORS;
++		}
++	}
++	return false;
++}
++
+ static int
+ emmc_write_sector(uint32_t lba, const uint8_t *sector)
+ {
+@@ -400,8 +481,10 @@ emmc_write_sector(uint32_t lba, const uint8_t *sector)
+ 	int error = 0;
+ 
+ 	uint64_t address = lba;
+-	bool root_write = emmc_writable && address >= emmc_first_lba &&
+-	    address - emmc_first_lba < emmc_nsectors;
++	bool root_write = emmc_file_mode ?
++	    (emmc_writable && emmc_file_lba_writable(address)) :
++	    (emmc_writable && address >= emmc_first_lba &&
++	    address - emmc_first_lba < emmc_nsectors);
+ 	bool log_write = emmc_log_enabled && address >= emmc_log_first_lba &&
+ 	    address - emmc_log_first_lba < A5_LOG_SECTORS;
+ 	if (!root_write && !log_write) {
+@@ -520,6 +603,116 @@ emmc_crc32(uint32_t crc, const uint8_t *data, size_t len)
+ 	return crc;
+ }
+ 
++/* emmcroot=FILE: read and check the header, then publish the file as the root. */
++static int
++emmc_file_load(void)
++{
++	uint32_t at = 0;
++	const uint8_t *h = emmc_file_hdr;
++	int error;
++
++	if (!PE_parse_boot_argn("emmcfile", &at, sizeof(at)) || at == 0) {
++		printf("A5XELTE eMMC: emmcroot=FILE needs emmcfile=<first sector of the file>\n");
++		return EINVAL;
++	}
++	if (at < emmc_part_first || at - emmc_part_first >= emmc_part_nsectors ||
++	    emmc_part_nsectors - (at - emmc_part_first) < EMMC_FILE_HDR_SECTORS) {
++		printf("A5XELTE eMMC: emmcfile=%u is outside USERDATA\n", at);
++		return EINVAL;
++	}
++	for (uint32_t i = 0; i < EMMC_FILE_HDR_SECTORS; i++) {
++		error = emmc_read_sector(at + i, emmc_file_hdr + (size_t)i * 512u);
++		if (error) {
++			printf("A5XELTE eMMC: FILE header read failed at %u (%d)\n", at + i, error);
++			return error;
++		}
++	}
++	uint32_t version = emmc_le32(h + 0x08);
++	uint32_t hdr_sectors = emmc_le32(h + 0x0c);
++	uint64_t file_sectors = emmc_le64(h + 0x10);
++	uint32_t n = emmc_le32(h + 0x18);
++	uint32_t flags = emmc_le32(h + 0x1c);
++	uint64_t part_first = emmc_le64(h + 0x20);
++	uint64_t part_sectors = emmc_le64(h + 0x28);
++	uint32_t ext_crc = emmc_le32(h + 0x30);
++	uint32_t hdr_crc = emmc_le32(h + 0x34);
++	if (memcmp(h, "M10IOSF1", 8) || version != 1 || hdr_sectors != EMMC_FILE_HDR_SECTORS ||
++	    flags != 0 || n == 0 || n > EMMC_FILE_MAX_EXTENTS) {
++		printf("A5XELTE eMMC: no valid M10IOSF1 header at sector %u\n", at);
++		return ENXIO;
++	}
++	if ((emmc_crc32(~0u, h, 0x34) ^ ~0u) != hdr_crc ||
++	    (emmc_crc32(~0u, h + EMMC_FILE_EXT_OFF, (size_t)n * 16u) ^ ~0u) != ext_crc) {
++		printf("A5XELTE eMMC: FILE header CRC mismatch\n");
++		return EIO;
++	}
++	if (part_first != emmc_part_first || part_sectors != emmc_part_nsectors) {
++		printf("A5XELTE eMMC: FILE header made for USERDATA %llu+%llu, GPT says %llu+%llu\n",
++		    part_first, part_sectors, emmc_part_first, emmc_part_nsectors);
++		return EINVAL;
++	}
++	if (file_sectors <= EMMC_FILE_HDR_SECTORS + 64u || file_sectors > UINT32_MAX) {
++		return EINVAL;
++	}
++	uint64_t running = 0;
++	for (uint32_t i = 0; i < n; i++) {
++		const uint8_t *p = h + EMMC_FILE_EXT_OFF + (size_t)i * 16u;
++		struct emmc_file_extent e = {
++			.logical = emmc_le32(p), .physical = emmc_le32(p + 4),
++			.count = emmc_le32(p + 8), .reserved = emmc_le32(p + 12),
++		};
++		if (e.logical != running || e.count == 0 || e.reserved != 0 ||
++		    e.physical < emmc_part_first ||
++		    e.physical - emmc_part_first >= emmc_part_nsectors ||
++		    e.count > emmc_part_nsectors - (e.physical - emmc_part_first) ||
++		    (uint64_t)e.count > file_sectors - running) {
++			printf("A5XELTE eMMC: FILE extent %u rejected (%u %u %u)\n",
++			    i, e.logical, e.physical, e.count);
++			return EINVAL;
++		}
++		running += e.count;
++		emmc_file_ext[i] = e;
++	}
++	if (running != file_sectors || emmc_file_ext[0].physical != at ||
++	    emmc_file_ext[0].count < EMMC_FILE_HDR_SECTORS) {
++		printf("A5XELTE eMMC: FILE extents do not describe the file\n");
++		return EINVAL;
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		for (uint32_t j = i + 1; j < n; j++) {
++			const struct emmc_file_extent *a = &emmc_file_ext[i], *b = &emmc_file_ext[j];
++			if (a->physical < (uint64_t)b->physical + b->count &&
++			    b->physical < (uint64_t)a->physical + a->count) {
++				printf("A5XELTE eMMC: FILE extents %u and %u overlap\n", i, j);
++				return EINVAL;
++			}
++		}
++	}
++	emmc_file_nextents = n;
++	emmc_first_lba = 0;
++	emmc_nsectors = file_sectors - EMMC_FILE_HDR_SECTORS;
++	emmc_file_mode = true;
++
++	int want_write = 0;
++	(void)PE_parse_boot_argn("emmcfilewrite", &want_write, sizeof(want_write));
++	emmc_writable = false;
++	if (want_write == 1) {
++		uint8_t vh[512];
++		uint32_t lba, contig;
++		/* HFS+ volume header: byte 1024 of the volume = root-device sector 2. */
++		if (!emmc_map_sector(2, &lba, &contig) && !emmc_read_sector(lba, vh) &&
++		    vh[0] == 'H' && (vh[1] == '+' || vh[1] == 'X')) {
++			emmc_writable = true;
++		} else {
++			printf("A5XELTE eMMC: FILE has no HFS+ volume header; staying read-only\n");
++		}
++	}
++	printf("A5XELTE eMMC: FILE root at sector %u: %u extents, %llu sectors (%llu MiB) %s\n",
++	    at, n, emmc_nsectors, emmc_nsectors / 2048u,
++	    emmc_writable ? "writable" : "read-only");
++	return 0;
++}
++
+ static int
+ emmc_find_root_partition(void)
+ {
+@@ -527,11 +720,14 @@ emmc_find_root_partition(void)
+ 	(void)PE_parse_boot_argn("emmcroot", emmc_partition_name,
+ 	    sizeof(emmc_partition_name));
+ 	emmc_partition_name[sizeof(emmc_partition_name) - 1] = '\0';
++	bool file = strcmp(emmc_partition_name, "FILE") == 0;
++	const char *gpt_name = file ? "USERDATA" : emmc_partition_name;
+ 	if (strcmp(emmc_partition_name, "SYSTEM") &&
+-	    strcmp(emmc_partition_name, "USERDATA")) {
+-		printf("A5XELTE eMMC: emmcroot must be SYSTEM or USERDATA\n");
++	    strcmp(emmc_partition_name, "USERDATA") && !file) {
++		printf("A5XELTE eMMC: emmcroot must be SYSTEM, USERDATA or FILE\n");
+ 		return EINVAL;
+ 	}
++	emmc_file_mode = false;
+ 	emmc_first_lba = 0;
+ 	emmc_nsectors = 0;
+ 	emmc_log_first_lba = 0;
+@@ -576,8 +772,8 @@ emmc_find_root_partition(void)
+ 			bool match = true;
+ 			bool system_match = true;
+ 			static const char system_name[] = "SYSTEM";
+-			for (unsigned k = 0; k <= strlen(emmc_partition_name); k++) {
+-				if (p[56 + k * 2] != (uint8_t)emmc_partition_name[k] ||
++			for (unsigned k = 0; k <= strlen(gpt_name); k++) {
++				if (p[56 + k * 2] != (uint8_t)gpt_name[k] ||
+ 				    p[57 + k * 2] != 0) {
+ 					match = false;
+ 					break;
+@@ -617,9 +813,24 @@ emmc_find_root_partition(void)
+ 		emmc_log_nsectors = 0;
+ 	}
+ 	if (!emmc_nsectors) {
+-		printf("A5XELTE eMMC: %s partition not found\n", emmc_partition_name);
++		printf("A5XELTE eMMC: %s partition not found\n", gpt_name);
+ 		return ENXIO;
+ 	}
++	if (file) {
++		printf("A5XELTE eMMC: GPT USERDATA first=%llu sectors=%llu (FILE root)\n",
++		    emmc_first_lba, emmc_nsectors);
++		emmc_part_first = emmc_first_lba;
++		emmc_part_nsectors = emmc_nsectors;
++		emmc_writable = false;
++		error = emmc_file_load();
++		if (error) {
++			/* Never leave the whole USERDATA partition as the root device. */
++			emmc_file_mode = false;
++			emmc_first_lba = 0;
++			emmc_nsectors = 0;
++		}
++		return error;
++	}
+ 	int enable_write = 0;
+ 	(void)PE_parse_boot_argn("emmcwrite", &enable_write, sizeof(enable_write));
+ 	emmc_writable = !strcmp(emmc_partition_name, "USERDATA") && enable_write == 1;
+@@ -716,9 +927,14 @@ emmc_strategy(buf_t bp)
+ 		uint64_t pos = off + n;
+ 		uint32_t skip = pos & 511u;
+ 		uint32_t take = MIN(count - n, 512u - skip);
+-		uint32_t lba = (uint32_t)(emmc_first_lba + pos / 512u);
++		uint32_t lba, contig;
++		error = emmc_map_sector(pos / 512u, &lba, &contig);
++		if (error) {
++			break;
++		}
+ 		if (emmc_fast && (buf_flags(bp) & B_READ) && skip == 0 && count - n >= 1024u) {
+-			uint32_t run = MIN((count - n) / 512u, EMMC_MAX_RUN);
++			/* A multi-block read never crosses the end of a FILE extent. */
++			uint32_t run = MIN(MIN((count - n) / 512u, EMMC_MAX_RUN), contig);
+ 			error = emmc_read_sectors(lba, run, (uint8_t *)vaddr + n);
+ 			if (error) {
+ 				break;
