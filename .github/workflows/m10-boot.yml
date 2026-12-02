@@ -7,8 +7,8 @@ on:
         description: "Run id of an xnu workflow run built with machine_config A5XELTE (the number in its URL)"
         required: true
       cmdline:
-        description: "XNU boot-args. Galaxy M10: j7hw=1 selects the Exynos7870 keys (same GPA pins as the J7 Prime), j7touch=0 keeps the J7 touch driver off I2C1 (the M10 backlight bus), j7fg=0 keeps the S2MU004 gauge code off the M10's S2MU005"
-        default: "debug=0xc serial=3 cpus=1 keepsyms=1 -noprogress j7hw=1 j7touch=0 j7fg=0"
+        description: "XNU boot-args. Galaxy M10: j7hw=1 selects the Exynos7870 keys (same GPA pins as the J7 Prime), j7touch=0 keeps the J7 touch driver off I2C1 (the M10 backlight bus), j7fg=0 keeps the S2MU004 gauge code off the M10's S2MU005, j7home=0 (no Home key on the M10) and j7keys_layout=1 (ALIVE banks GPA0 0x40, GPA1 0x60, GPA2 0x80) enable Power/Volume"
+        default: "debug=0xc serial=3 cpus=1 keepsyms=1 -noprogress j7hw=1 j7touch=0 j7fg=0 j7home=0 j7keys_layout=1"
       board:
         description: "iPhone identity of the iOS root this boot image goes with (must match the ios-root run you flashed)"
         type: choice

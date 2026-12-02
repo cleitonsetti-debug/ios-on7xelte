@@ -1,0 +1,86 @@
+diff --git a/bsd/dev/a5xelte_keys.c b/bsd/dev/a5xelte_keys.c
+index 6622745..27bdd4c 100644
+--- a/bsd/dev/a5xelte_keys.c
++++ b/bsd/dev/a5xelte_keys.c
+@@ -124,6 +124,11 @@ a5_keys_thread(void *arg, wait_result_t result)
+  * live registers (every key pin must be an input/EINT pin that idles high)
+  * and only a layout that matches is used.  Everything is read only, and
+  * boot-arg j7keys_layout=1|2 forces a layout.
++ *
++ * The Galaxy M10 (SM-M105, Exynos7870) uses the same Power GPA0-0 and Volume
++ * GPA2-0/GPA2-1 pins but has no Home key: GPA1-7 idles low there, so the
++ * layout check failed and the keys were disabled.  Boot-arg j7home=0 drops
++ * the Home key from both the layout check and the event loop.
+  */
+ #define J7K_ALIVE_PA 0x139f0000u
+ 
+@@ -132,13 +137,18 @@ extern kern_return_t kernel_thread_start_priority(thread_continue_t, void *, int
+ static uint32_t j7k_bank[3];    /* register offsets of GPA0, GPA1, GPA2 */
+ /* Key order of sweet_hid_key(): power, volume up, volume down, home. */
+ static const uint8_t j7k_pins[4] = {0, 16, 17, 15};
++/* Keys in use: 4 with the Home key (J7 Prime), 3 without it (j7home=0, M10). */
++static unsigned j7k_nkeys = 4;
++/* Only the key pins are sampled, so other ALIVE inputs (interrupt lines of
++ * other chips on GPA0/GPA1/GPA2) changing level cannot reset the debounce. */
++static uint32_t j7k_mask;
+ 
+ static uint32_t
+ j7k_sample(void)
+ {
+-	return (a5_keys_read(j7k_bank[0] + 4) & 0xffu) |
++	return ((a5_keys_read(j7k_bank[0] + 4) & 0xffu) |
+ 	       ((a5_keys_read(j7k_bank[1] + 4) & 0xffu) << 8) |
+-	       ((a5_keys_read(j7k_bank[2] + 4) & 0xffu) << 16);
++	       ((a5_keys_read(j7k_bank[2] + 4) & 0xffu) << 16)) & j7k_mask;
+ }
+ 
+ static bool
+@@ -147,7 +157,7 @@ j7k_layout_matches(const uint32_t bank[3])
+ 	/* GPA0-0 power, GPA2-0 volume up, GPA2-1 volume down, GPA1-7 home */
+ 	static const uint8_t which[4] = {0, 2, 2, 1};
+ 	static const uint8_t pin[4] = {0, 0, 1, 7};
+-	for (unsigned i = 0; i < 4; i++) {
++	for (unsigned i = 0; i < j7k_nkeys; i++) {
+ 		uint32_t con = (a5_keys_read(bank[which[i]]) >> (4u * pin[i])) & 0xfu;
+ 		uint32_t dat = a5_keys_read(bank[which[i]] + 4);
+ 		if ((con != 0x0u && con != 0xfu) || !(dat & (1u << pin[i]))) {
+@@ -177,7 +187,7 @@ j7k_thread(void *arg, wait_result_t result)
+ 			repeated = 0;
+ 		}
+ 		if (repeated == 2 && stable != sample) {
+-			for (unsigned key = 0; key < 4; key++) {
++			for (unsigned key = 0; key < j7k_nkeys; key++) {
+ 				uint32_t bit = 1u << j7k_pins[key];
+ 				if ((stable ^ sample) & bit) {
+ 					int down = !(sample & bit);
+@@ -205,13 +215,19 @@ j7prime_keys_init(void)
+ 	const uint32_t *chosen = NULL;
+ 	int enabled = 1;
+ 	int forced = 0;
++	int home = 1;
+ 	thread_t thread;
+ 	(void)PE_parse_boot_argn("j7keys", &enabled, sizeof(enabled));
+ 	(void)PE_parse_boot_argn("j7keys_layout", &forced, sizeof(forced));
++	(void)PE_parse_boot_argn("j7home", &home, sizeof(home));
+ 	if (!enabled) {
+ 		printf("J7 KEYS: disabled\n");
+ 		return;
+ 	}
++	if (!home) {
++		j7k_nkeys = 3;
++		printf("J7 KEYS: no Home key (j7home=0): Power, Volume Up, Volume Down only\n");
++	}
+ 	a5_alive = ml_io_map(J7K_ALIVE_PA, 0x1000);
+ 	if (!a5_alive) {
+ 		printf("J7 KEYS: ALIVE mapping failed\n");
+@@ -237,6 +253,10 @@ j7prime_keys_init(void)
+ 	for (unsigned i = 0; i < 3; i++) {
+ 		j7k_bank[i] = chosen[i];
+ 	}
++	j7k_mask = 0;
++	for (unsigned key = 0; key < j7k_nkeys; key++) {
++		j7k_mask |= 1u << j7k_pins[key];
++	}
+ 	printf("J7 KEYS: using GPA0=%#x GPA1=%#x GPA2=%#x sample=%#x\n",
+ 	    j7k_bank[0], j7k_bank[1], j7k_bank[2], j7k_sample());
+ 	if (kernel_thread_start_priority(j7k_thread, NULL, 28, &thread) == KERN_SUCCESS) {
