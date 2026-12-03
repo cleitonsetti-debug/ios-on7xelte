@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       size_mb:
-        description: HFSX volume size in MiB (must fit USERDATA, 21566 MiB on SM-G930F)
+        description: HFSX volume size in MiB (must fit USERDATA, 21566 MiB on SM-G930F; Galaxy M10 file root ~11264)
         default: "20480"
       ipsw_device:
         description: ipsw.me identifier of the userland source (iPhone10,2 = iPhone 8 Plus, iPhone10,3 = iPhone X)
@@ -22,6 +22,9 @@ on:
       ios_version:
         description: iOS version
         default: "16.7.16"
+      runner:
+        description: macOS runner label (macos-15-intel when the arm64 macos-15 queue does not pick the job up)
+        default: "macos-15"
 
 permissions:
   contents: write
@@ -29,7 +32,7 @@ permissions:
 jobs:
   root:
     if: github.event.repository.private == true
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 180
     env:
       GH_TOKEN: ${{ github.token }}
