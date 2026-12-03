@@ -83,3 +83,27 @@ First on-device step: a 32 MiB empty journaled HFSX (`M10TEST`, mkfs.hfsplus -s 
 Expect `A5XELTE eMMC: FILE root at sector N: ... read-only`, `BSD root: emmcroot0`, the HFS mount,
 then the panic for the missing /sbin/launchd.
 
+### Results (2026-12-02)
+
+- 32 MiB HFSX test file, read-only: `BSD root: emmcroot0`, then the HFS journal had to be created at
+  first mount and the write was refused (`do_jnl_io: strategy err 0x1e`), so the mount failed.
+- Same file with `emmcfilewrite=1`: `FILE root at sector 34914304: 1 extents, 65536 sectors (32 MiB)
+  writable`, `journal start/end pointers reset`, `hfs: mounted M10TEST`, then the expected
+  `exec of /sbin/launchd failed, errno 2`. Back in postmarketOS `check` passed and exactly 21 bytes
+  of the file had changed.
+- iOS 16.7.16 root (ios-root in a private repository, `size_mb=11264`, `runner=macos-15-intel`,
+  23 min) streamed into `~/ios-root.img`: launchd starts the daemons (`exec backboardd`,
+  `mediaserverd`, `configd`, `powerd`, ...), `logd_helper` is caught burning CPU on one core, and
+  later the screen is a loop of `exec bluetoothd` / `exec fairplayd.H2` / `exec xpcproxy`
+  (relaunches without the hardware, as on the other ports).
+
+## Console log in a second file (patch 0903)
+
+With `emmcroot=FILE`, `a5log=1 emmclogfile=<sector>` sends patch 0110's 4 MiB console ring to a
+second M10IOSF1 file instead of SYSTEM: `m10-ios-root.py newlog ~/ios-log.img`, `finalize` it, put
+its `EMMCFILE` in `emmclogfile=`, and after the iOS boot `readlog ~/ios-log.img out.txt` decodes
+it. The log file's extents are checked like the root's and must not overlap them; log writes are
+checked against the log file's list (never its header). Off-device: 8193 log sectors written
+through the guard, header and root-with-root-read-only writes refused, overlapping files
+rejected, e2fsck clean, `readlog` decodes the ring.
+

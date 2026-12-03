@@ -9,6 +9,8 @@ the file's blocks are on the eMMC (bsd/dev/a5xelte_emmc.c, emmcroot=FILE).
   sudo python3 m10-ios-root.py finalize FILE              map the extents, write the header, verify
   sudo python3 m10-ios-root.py check FILE [--full]        verify again (header, extents, raw sectors)
   sudo python3 m10-ios-root.py unlock FILE                drop the immutable flag (before deleting FILE)
+  python3 m10-ios-root.py newlog FILE                     a 4 MiB console-log file (then finalize it: emmclogfile=)
+  sudo python3 m10-ios-root.py readlog FILE OUT.txt       decode the console log XNU wrote there (a5log=1)
   python3 m10-ios-root.py bootargs IMAGE 'boot args'      rewrite the XNU boot-args in hakios-m10.img
 
 Header (little endian, 64 KiB, file offset 0):
@@ -370,6 +372,39 @@ def cmd_unlock(a):
     print("  protecao removida de %s" % a.file)
 
 
+LOG_RING = 4 << 20
+
+
+def cmd_newlog(a):
+    if os.path.exists(a.file):
+        die("%s already exists" % a.file)
+    fd = os.open(a.file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        write_all(fd, b"\0" * (HDR_BYTES + 512 + LOG_RING + 3584))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    print("  arquivo de registro criado: %s (agora rode finalize nele)" % a.file)
+
+
+def cmd_readlog(a):
+    drop_caches()
+    with open(a.file, "rb") as f:
+        f.seek(HDR_BYTES)
+        data = f.read(512 + LOG_RING)
+    if len(data) != 512 + LOG_RING:
+        die("log file too short")
+    magic, version, size, total, seq = struct.unpack_from("<8sIIQQ", data)
+    if magic != b"A5XLOG1\0" or version != 1 or size != LOG_RING or not seq:
+        die("no A5XLOG1 record yet (the iOS boot did not flush the log)")
+    ring = data[512:]
+    raw = ring[:total] if total <= size else ring[total % size:] + ring[:total % size]
+    with open(a.output, "w") as o:
+        o.write(raw.decode("utf-8", "replace").replace("\r", ""))
+    print("  gravacao #%d; %d bytes escritos; %d bytes recuperados%s" % (
+        seq, total, len(raw), " (os mais antigos foram sobrescritos)" if total > size else ""))
+
+
 def cmd_bootargs(a):
     """Rewrite cmdline[608] of the SWEETXNU payload embedded at 0x2010 of the M10 Image."""
     args = a.args.encode()
@@ -407,13 +442,19 @@ def main():
         s.add_argument("--test-disk-ok", action="store_true", help=argparse.SUPPRESS)
         if name == "check":
             s.add_argument("--full", action="store_true", help="compare every sector")
+    s = sub.add_parser("newlog")
+    s.add_argument("file")
+    s = sub.add_parser("readlog")
+    s.add_argument("file")
+    s.add_argument("output")
     s = sub.add_parser("bootargs")
     s.add_argument("image")
     s.add_argument("args")
     s.add_argument("-o", "--output")
     a = ap.parse_args()
     {"write": cmd_write, "finalize": cmd_finalize, "check": cmd_check,
-     "unlock": cmd_unlock, "bootargs": cmd_bootargs}[a.cmd](a)
+     "unlock": cmd_unlock, "bootargs": cmd_bootargs, "newlog": cmd_newlog,
+     "readlog": cmd_readlog}[a.cmd](a)
 
 
 if __name__ == "__main__":
