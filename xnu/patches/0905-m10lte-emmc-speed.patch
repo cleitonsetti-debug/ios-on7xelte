@@ -1,0 +1,351 @@
+diff --git a/bsd/dev/a5xelte_emmc.c b/bsd/dev/a5xelte_emmc.c
+--- a/bsd/dev/a5xelte_emmc.c
++++ b/bsd/dev/a5xelte_emmc.c
+@@ -36,6 +36,8 @@
+ #include <miscfs/devfs/devfs.h>
+ #include <kern/locks.h>
+ #include <kern/sched_prim.h>
++#include <kern/clock.h>
++#include <mach/mach_time.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+ #include <libkern/libkern.h>
+@@ -93,6 +95,14 @@
+ #define CMD_STOP_ABORT  (1u << 14) /* this command is a stop/abort (CMD12) */
+ #define STATUS_BUSY     (1u << 9)  /* card data busy (DAT0 low) */
+ #define EMMC_MAX_RUN    32u        /* sectors per CMD18: 16 KiB, bounds the polled time under the lock */
++/* emmcrun=N (1..256) raises the run for CMD18 and, with emmcfastw=1, CMD25 multi-block writes. */
++#define EMMC_RUN_LIMIT  256u
++static uint32_t emmc_run = EMMC_MAX_RUN;
++static bool emmc_fastw;
++/* I/O statistics, printed every 10 s while I/O happens (emmcstats=1, on by default). */
++static bool emmc_stats = true;
++static uint64_t emmc_st_last, emmc_st_rd_cmds, emmc_st_rd_secs, emmc_st_rd_abs;
++static uint64_t emmc_st_wr_cmds, emmc_st_wr_secs, emmc_st_wr_abs;
+ 
+ static vm_offset_t emmc_regs;
+ static uint64_t emmc_first_lba, emmc_nsectors;
+@@ -292,7 +302,7 @@
+ 	uint32_t limit;
+ 	int error = 0;
+ 
+-	if (width > 2 || ver == 0 || ver == 0xffff || nsect == 0 || nsect > EMMC_MAX_RUN ||
++	if (width > 2 || ver == 0 || ver == 0xffff || nsect == 0 || nsect > EMMC_RUN_LIMIT ||
+ 	    !(emmc_rd(EMMC_PWREN) & 1u) || !(emmc_rd(EMMC_CLKENA) & 1u)) {
+ 		return ENXIO;
+ 	}
+@@ -492,6 +502,160 @@
+ 	return emmc_ext_data_lba(emmc_file_ext, emmc_file_nextents, lba);
+ }
+ 
++/* May this absolute sector be written (root partition/file, or the log area)? */
++static bool
++emmc_lba_writable(uint64_t address)
++{
++	bool root_write = emmc_file_mode ?
++	    (emmc_writable && emmc_file_lba_writable(address)) :
++	    (emmc_writable && address >= emmc_first_lba &&
++	    address - emmc_first_lba < emmc_nsectors);
++	bool log_write = emmc_log_enabled && (emmc_log_file ?
++	    emmc_ext_data_lba(emmc_logf_ext, emmc_logf_nextents, address) :
++	    (address >= emmc_log_first_lba &&
++	    address - emmc_log_first_lba < A5_LOG_SECTORS));
++	return root_write || log_write;
++}
++
++static int emmc_write_sector(uint32_t lba, const uint8_t *sector);
++static void emmc_abort_transfer(void);
++static int emmc_wait_not_busy(void);
++
++/*
++ * emmcfastw=1: CMD25 multi-block write of nsect (<= emmcrun) consecutive sectors with the
++ * controller's auto-stop, PIO like CMD24, so the card's program time is waited once per run
++ * instead of once per sector. Every sector of the run passes the same check as a single write
++ * before the command is sent.
++ */
++static int
++emmc_write_sectors_once(uint32_t lba, uint32_t nsect, const uint8_t *in)
++{
++	uint32_t hcon = emmc_rd(EMMC_HCON);
++	uint32_t width = (hcon >> 7) & 7u;
++	uint32_t ver = emmc_rd(EMMC_VERID) & 0xffffu;
++	uint32_t data_off = ver < 0x240au ? 0x100u : 0x200u;
++	uint32_t unit, words, written = 0;
++	uint32_t ctrl = emmc_rd(EMMC_CTRL);
++	uint32_t ints = emmc_rd(EMMC_INTMASK);
++	uint32_t limit;
++	int error = 0;
++
++	for (uint32_t i = 0; i < nsect; i++) {
++		if (!emmc_lba_writable((uint64_t)lba + i)) {
++			return EROFS;
++		}
++	}
++	if (width > 2 || ver == 0 || ver == 0xffff || nsect == 0 || nsect > EMMC_RUN_LIMIT ||
++	    !(emmc_rd(EMMC_PWREN) & 1u) || !(emmc_rd(EMMC_CLKENA) & 1u)) {
++		return ENXIO;
++	}
++	unit = 2u << width;
++	words = nsect * 512u / unit;
++	limit = 4000000u + 500000u * nsect;
++	if (emmc_rd(EMMC_STATUS) & STATUS_BUSY) {
++		return EBUSY;
++	}
++	emmc_wr(EMMC_INTMASK, 0);
++	emmc_wr(EMMC_CTRL, (ctrl & ~(CTRL_INT_ENABLE | CTRL_DMA_ENABLE |
++	    CTRL_USE_IDMAC)) | CTRL_FIFO_RESET);
++	for (unsigned i = 0; i < 1000000; i++) {
++		if (!(emmc_rd(EMMC_CTRL) & CTRL_FIFO_RESET)) {
++			break;
++		}
++		if (i == 999999) {
++			error = ETIMEDOUT;
++			goto out;
++		}
++	}
++	emmc_wr(EMMC_TMOUT, 0x573177ffu);
++	emmc_wr(EMMC_BLKSIZ, 512);
++	emmc_wr(EMMC_BYTCNT, nsect * 512u);
++	emmc_wr(EMMC_RINTSTS, 0xffffffffu);
++	emmc_wr(EMMC_CMDARG, lba);
++	uint32_t command = CMD_START | CMD_WAIT_DATA | CMD_DATA | CMD_WRITE |
++	    CMD_RESP_CRC | CMD_RESP | CMD_SEND_STOP | 25u;
++	if ((emmc_rd(EMMC_CLKSEL) >> 16) & 7u) {
++		command |= CMD_HOLD;
++	}
++	emmc_wr(EMMC_CMD, command);
++	for (unsigned i = 0; i < limit; i++) {
++		uint32_t pending = emmc_rd(EMMC_RINTSTS);
++		if (pending & INT_ERRORS) {
++			printf("A5XELTE eMMC: CMD25 error lba=%u n=%u rint=%x status=%x words=%u/%u\n",
++			    lba, nsect, pending, emmc_rd(EMMC_STATUS), written, words);
++			error = EIO;
++			goto out;
++		}
++		if (pending & INT_HTO) {
++			emmc_wr(EMMC_RINTSTS, INT_HTO);
++		}
++		uint32_t fifo = (emmc_rd(EMMC_STATUS) >> 17) & 0x1fffu;
++		while (fifo < EMMC_FIFO_DEPTH && written < words) {
++			if (unit == 8) {
++				uint64_t v;
++				memcpy(&v, in + (size_t)written * 8u, 8);
++				emmc_wr(data_off, (uint32_t)v);
++				emmc_wr(data_off + 4, (uint32_t)(v >> 32));
++			} else if (unit == 4) {
++				uint32_t v;
++				memcpy(&v, in + (size_t)written * 4u, 4);
++				emmc_wr(data_off, v);
++			} else {
++				uint16_t v;
++				memcpy(&v, in + (size_t)written * 2u, 2);
++				*(volatile uint16_t *)(emmc_regs + data_off) = v;
++			}
++			written++;
++			fifo++;
++		}
++		if (pending & INT_TXDR) {
++			emmc_wr(EMMC_RINTSTS, INT_TXDR);
++		}
++		if (written == words && (pending & INT_DATA_OVER) && (pending & INT_CMD_DONE)) {
++			/* The auto-stop CMD12 is an R1b: the card programs the run, then leaves busy. */
++			error = emmc_wait_not_busy();
++			if (error) {
++				printf("A5XELTE eMMC: CMD25 card busy after data lba=%u n=%u\n", lba, nsect);
++			}
++			goto out;
++		}
++		if (i == limit - 1) {
++			printf("A5XELTE eMMC: CMD25 timeout lba=%u n=%u rint=%x words=%u/%u\n",
++			    lba, nsect, pending, written, words);
++			error = ETIMEDOUT;
++		}
++	}
++	if (!error && written != words) {
++		error = ETIMEDOUT;
++	}
++out:
++	emmc_wr(EMMC_RINTSTS, 0xffffffffu);
++	emmc_wr(EMMC_INTMASK, ints);
++	return error;
++}
++
++/* Never worse than single-sector writes: after a CMD25 failure the run is rewritten with CMD24. */
++static int
++emmc_write_sectors(uint32_t lba, uint32_t nsect, const uint8_t *in)
++{
++	int error;
++
++	if (emmc_fastw && nsect > 1) {
++		error = emmc_write_sectors_once(lba, nsect, in);
++		if (!error || error == EROFS) {
++			return error;
++		}
++		emmc_abort_transfer();
++	}
++	for (uint32_t i = 0; i < nsect; i++) {
++		error = emmc_write_sector(lba + i, in + (size_t)i * 512u);
++		if (error) {
++			return error;
++		}
++	}
++	return 0;
++}
++
+ static int
+ emmc_write_sector(uint32_t lba, const uint8_t *sector)
+ {
+@@ -505,16 +669,7 @@
+ 	uint32_t ints = emmc_rd(EMMC_INTMASK);
+ 	int error = 0;
+ 
+-	uint64_t address = lba;
+-	bool root_write = emmc_file_mode ?
+-	    (emmc_writable && emmc_file_lba_writable(address)) :
+-	    (emmc_writable && address >= emmc_first_lba &&
+-	    address - emmc_first_lba < emmc_nsectors);
+-	bool log_write = emmc_log_enabled && (emmc_log_file ?
+-	    emmc_ext_data_lba(emmc_logf_ext, emmc_logf_nextents, address) :
+-	    (address >= emmc_log_first_lba &&
+-	    address - emmc_log_first_lba < A5_LOG_SECTORS));
+-	if (!root_write && !log_write) {
++	if (!emmc_lba_writable(lba)) {
+ 		return EROFS;
+ 	}
+ 	if (width > 2 || ver == 0 || ver == 0xffff ||
+@@ -911,14 +1066,33 @@
+ 	return 0;
+ }
+ 
+-void
+-a5xelte_emmc_probe(void)
++/*
++ * Transfer tuning boot-args. They used to be read only by the opt-in probe (emmcprobe=1), so
++ * emmcfast=1 alone never reached the root device: read them on the root path as well.
++ */
++static void
++emmc_parse_tuning(void)
+ {
+-	uint32_t fast = 0;
++	uint32_t fast = 0, run = 0;
++	int fastw = 0, stats = 1;
+ 
+ 	if (PE_parse_boot_argn("emmcfast", &fast, sizeof(fast)) && fast) {
+ 		emmc_fast = true;
+ 	}
++	if (PE_parse_boot_argn("emmcrun", &run, sizeof(run)) && run >= 1 && run <= EMMC_RUN_LIMIT) {
++		emmc_run = run;
++	}
++	if (PE_parse_boot_argn("emmcfastw", &fastw, sizeof(fastw)) && fastw) {
++		emmc_fastw = true;
++	}
++	(void)PE_parse_boot_argn("emmcstats", &stats, sizeof(stats));
++	emmc_stats = stats != 0;
++}
++
++void
++a5xelte_emmc_probe(void)
++{
++	emmc_parse_tuning();
+ 	if (!emmc_map_host()) {
+ 		(void)emmc_find_root_partition();
+ 	}
+@@ -939,6 +1113,41 @@
+ static uint32_t emmc_secsize = 512;
+ static uint8_t emmc_bounce[512];
+ 
++/* Called under the eMMC lock. */
++static void
++emmc_io_stat(bool is_read, uint32_t sectors, uint64_t abs)
++{
++	if (!emmc_stats) {
++		return;
++	}
++	if (is_read) {
++		emmc_st_rd_cmds++;
++		emmc_st_rd_secs += sectors;
++		emmc_st_rd_abs += abs;
++	} else {
++		emmc_st_wr_cmds++;
++		emmc_st_wr_secs += sectors;
++		emmc_st_wr_abs += abs;
++	}
++	uint64_t now = mach_absolute_time(), interval, ns_rd, ns_wr;
++	nanoseconds_to_absolutetime(10ull * NSEC_PER_SEC, &interval);
++	if (emmc_st_last == 0) {
++		emmc_st_last = now;
++		return;
++	}
++	if (now - emmc_st_last < interval) {
++		return;
++	}
++	absolutetime_to_nanoseconds(emmc_st_rd_abs, &ns_rd);
++	absolutetime_to_nanoseconds(emmc_st_wr_abs, &ns_wr);
++	printf("A5XELTE eMMC: io rd %llu cmd %llu KiB %llu ms, wr %llu cmd %llu KiB %llu ms\n",
++	    emmc_st_rd_cmds, emmc_st_rd_secs / 2u, ns_rd / 1000000u,
++	    emmc_st_wr_cmds, emmc_st_wr_secs / 2u, ns_wr / 1000000u);
++	emmc_st_last = now;
++	emmc_st_rd_cmds = emmc_st_rd_secs = emmc_st_rd_abs = 0;
++	emmc_st_wr_cmds = emmc_st_wr_secs = emmc_st_wr_abs = 0;
++}
++
+ static void
+ emmc_strategy(buf_t bp)
+ {
+@@ -977,10 +1186,15 @@
+ 		if (error) {
+ 			break;
+ 		}
+-		if (emmc_fast && (buf_flags(bp) & B_READ) && skip == 0 && count - n >= 1024u) {
+-			/* A multi-block read never crosses the end of a FILE extent. */
+-			uint32_t run = MIN(MIN((count - n) / 512u, EMMC_MAX_RUN), contig);
+-			error = emmc_read_sectors(lba, run, (uint8_t *)vaddr + n);
++		bool is_read = (buf_flags(bp) & B_READ) != 0;
++		if (((emmc_fast && is_read) || (emmc_fastw && !is_read)) && skip == 0 &&
++		    count - n >= 1024u) {
++			/* A multi-block run never crosses the end of a FILE extent. */
++			uint32_t run = MIN(MIN((count - n) / 512u, emmc_run), contig);
++			uint64_t t0 = mach_absolute_time();
++			error = is_read ? emmc_read_sectors(lba, run, (uint8_t *)vaddr + n) :
++			    emmc_write_sectors(lba, run, (const uint8_t *)vaddr + n);
++			emmc_io_stat(is_read, run, mach_absolute_time() - t0);
+ 			if (error) {
+ 				break;
+ 			}
+@@ -988,6 +1202,7 @@
+ 			buf_setresid(bp, count - n);
+ 			continue;
+ 		}
++		uint64_t t0 = mach_absolute_time();
+ 		if (buf_flags(bp) & B_READ) {
+ 			error = emmc_read_sector(lba, emmc_bounce);
+ 			if (!error) {
+@@ -1002,6 +1217,7 @@
+ 				error = emmc_write_sector(lba, emmc_bounce);
+ 			}
+ 		}
++		emmc_io_stat((buf_flags(bp) & B_READ) != 0, 1, mach_absolute_time() - t0);
+ 		if (error) {
+ 			break;
+ 		}
+@@ -1266,6 +1482,7 @@
+ a5xelte_emmc_rootdev(dev_t *dev)
+ {
+ 	if (!emmc_ready) {
++		emmc_parse_tuning();
+ 		int error = emmc_map_host();
+ 		if (error) {
+ 			return error;
+@@ -1286,8 +1503,10 @@
+ 		devfs_make_node(emmc_bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "emmcroot0");
+ 		devfs_make_node(makedev(cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "remmcroot0");
+ 		emmc_ready = true;
+-		printf("A5XELTE eMMC: /dev/emmcroot0 ready, GPT %s %s\n",
+-		    emmc_partition_name, emmc_writable ? "writable" : "read-only");
++		printf("A5XELTE eMMC: /dev/emmcroot0 ready, GPT %s %s; reads %s, writes %s, run %u\n",
++		    emmc_partition_name, emmc_writable ? "writable" : "read-only",
++		    emmc_fast ? "multi-block" : "single", emmc_fastw ? "multi-block" : "single",
++		    emmc_run);
+ 		emmc_log_start();
+ 	}
+ 	*dev = emmc_bdev;

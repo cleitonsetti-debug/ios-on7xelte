@@ -132,3 +132,19 @@ Checked off-device against a model of the controller and of the chip: the bus se
 register writes (only GPC2-0/1 nibbles change). Keep `j7touch=0`: the J7 touch bus (I2C1) is the
 M10's backlight bus.
 
+## Faster storage (patch 0905)
+
+The first lock-screen boot took about 25 minutes. Two causes in the driver:
+
+- `emmcfast=1` was only read by the opt-in probe (`emmcprobe=1`), so on the root path every read
+  was a single-sector CMD17. The tuning boot-args are now read on the root path too.
+- every write was a single-sector CMD24 followed by a wait for the card's program time.
+  `emmcfastw=1` adds CMD25 multi-block PIO writes with auto-stop (one busy wait per run); every
+  sector of a run passes the same write check first, and a failed run is rewritten with CMD24.
+  `emmcrun=N` (1..256, default 32) sets the run for reads and writes; runs never cross a FILE
+  extent.
+
+`A5XELTE eMMC: io rd N cmd K KiB T ms, wr ...` is printed every 10 s while I/O happens
+(`emmcstats=0` turns it off). Off-device: 4x300-sector writes over a 776-extent file with
+`emmcrun=128/256` read back exactly and change no sector outside the file.
+
