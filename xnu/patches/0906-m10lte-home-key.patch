@@ -1,0 +1,39 @@
+diff --git a/bsd/dev/a5xelte_keys.c b/bsd/dev/a5xelte_keys.c
+--- a/bsd/dev/a5xelte_keys.c
++++ b/bsd/dev/a5xelte_keys.c
+@@ -139,6 +139,11 @@
+ static const uint8_t j7k_pins[4] = {0, 16, 17, 15};
+ /* Keys in use: 4 with the Home key (J7 Prime), 3 without it (j7home=0, M10). */
+ static unsigned j7k_nkeys = 4;
++/*
++ * m10homekey=1|2: the M10 has no Home key, but the iPhone 8 Plus userland needs one (unlock,
++ * go home, app switcher). This physical key (1 volume up, 2 volume down) is reported as Home.
++ */
++static unsigned j7k_homekey;
+ /* Only the key pins are sampled, so other ALIVE inputs (interrupt lines of
+  * other chips on GPA0/GPA1/GPA2) changing level cannot reset the debounce. */
+ static uint32_t j7k_mask;
+@@ -198,7 +203,7 @@
+ 					if (key == 0 && down) {
+ 						a5xelte_power_pressed_at = mach_absolute_time();
+ 					}
+-					sweet_hid_key((int)key, down);
++					sweet_hid_key(j7k_homekey && key == j7k_homekey ? 3 : (int)key, down);
+ 				}
+ 			}
+ 			stable = sample;
+@@ -220,6 +225,14 @@
+ 	(void)PE_parse_boot_argn("j7keys", &enabled, sizeof(enabled));
+ 	(void)PE_parse_boot_argn("j7keys_layout", &forced, sizeof(forced));
+ 	(void)PE_parse_boot_argn("j7home", &home, sizeof(home));
++	{
++		int hk = 0;
++		if (!home && PE_parse_boot_argn("m10homekey", &hk, sizeof(hk)) && (hk == 1 || hk == 2)) {
++			j7k_homekey = (unsigned)hk;
++			printf("J7 KEYS: %s reported as Home (m10homekey=%d)\n",
++			    hk == 1 ? "Volume Up" : "Volume Down", hk);
++		}
++	}
+ 	if (!enabled) {
+ 		printf("J7 KEYS: disabled\n");
+ 		return;

@@ -148,3 +148,12 @@ The first lock-screen boot took about 25 minutes. Two causes in the driver:
 (`emmcstats=0` turns it off). Off-device: 4x300-sector writes over a 776-extent file with
 `emmcrun=128/256` read back exactly and change no sector outside the file.
 
+## Touch result and a Home key (patch 0906)
+
+`m10touch=1` works on the first try: `boot status 0x20`, `device id ac 7a 70`, `panel info max
+x=720 y=1520 tx=18`, and swipes from the bottom edge reach SpringBoard (`SWEET HID: touch 0 down
+at 368,1469 ... up at 262,24 edge`), followed by animations at up to 24 fps.
+
+The userland is an iPhone 8 Plus: its lock screen opens with the Home button, which the M10 does
+not have. `m10homekey=1|2` (with `j7home=0`) reports Volume Up or Volume Down as Home.
+
