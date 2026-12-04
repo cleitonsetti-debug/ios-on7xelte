@@ -1,0 +1,445 @@
+diff --git a/bsd/dev/a5xelte_touch.c b/bsd/dev/a5xelte_touch.c
+index 149a42a..312029e 100644
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -1255,6 +1255,425 @@ j7prime_touch_start(void)
+ }
+ 
+ 
++/*
++ * Samsung Galaxy M10 (SM-M105, Exynos7870): boot-arg m10touch=1, with j7hw=1.
++ *
++ * Touch is the panel's TDDI controller speaking Samsung's sec_ts commands (the
++ * same ones Linux s6sy761 uses) on I2C6 (0x13890000, S3C2440 register layout),
++ * 7-bit address 0x48, with its attention line on GPA0-6 (active low).  Its
++ * supplies (LDO30/LDO34) are the panel's, which boot firmware has already
++ * powered: nothing here touches a PMIC.  I2C1, where the J7 Prime's touch
++ * lives, carries the M10's backlight and is never used here (keep j7touch=0).
++ * Only the I2C6 clock gate (CMU_PERI 0x810 bit 19, and the PERIC0 bus gate bit 3)
++ * is set if clear, and only GPC2-0/1 are switched to their I2C function, as
++ * Linux's i2c6_bus does.  Commands sent: read event / status / ID / panel info,
++ * clear event stack, touch function = touch, sense on; a software reset (0x12)
++ * only if the controller is not in application mode.
++ *
++ * Boot-args: m10touch_log=1 prints raw events, m10touch_rs=0 sends STOP and a
++ * new START instead of a repeated START between a command and its read,
++ * m10touch_clk=0 never writes the clock gate, m10touch_div=N sets the I2C
++ * prescaler (CON low nibble).
++ */
++#define M10T_GATE_I2C6  (1u << 19)
++#define M10T_PINS_PA    0x139c0000u  /* pinctrl_nfc, GPC2 bank at +0 */
++#define M10T_I2C_PA     0x13890000u
++#define M10T_ALIVE_PA   0x139f0000u  /* GPA0 CON +0x40, DAT +0x44 */
++#define M10T_ADDR       0x90u        /* 7-bit 0x48 */
++#define M10T_IRQ_BIT    (1u << 6)    /* GPA0-6 */
++#define M10T_FINGERS    10
++#define M10T_W          720
++#define M10T_H          1520
++#define M10T_EVENT      8
++#define M10T_EVENTS     32
++
++static vm_offset_t m10t_i2c;
++static vm_offset_t m10t_alive;
++static int m10t_sleep;
++static unsigned m10t_errors;
++static unsigned m10t_con = 0xe1u;  /* ACK, PCLK/512, IRQ flag, divider 1 */
++static bool m10t_rs = true;
++static bool m10t_active[M10T_FINGERS];
++static uint16_t m10t_x[M10T_FINGERS], m10t_y[M10T_FINGERS];
++static unsigned m10t_max_x = M10T_W, m10t_max_y = M10T_H;
++static unsigned m10t_lines;
++
++static void
++m10t_sleep_ms(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&m10t_sleep, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static bool
++m10t_idle_bus(vm_offset_t i2c)
++{
++	for (unsigned n = 0; n < 5000; n++) {
++		if (!(a5touch_read(i2c, 4) & 0x20u)) {
++			return true;
++		}
++		delay(1);
++	}
++	if (++m10t_errors <= 8) {
++		printf("M10 TOUCH: I2C busy before message stat=%#x\n", a5touch_read(i2c, 4));
++	}
++	return false;
++}
++
++/* Wait for the byte/address interrupt; false on timeout or (if ack) on NACK. */
++static bool
++m10t_step(vm_offset_t i2c, bool ack, const char *what, unsigned n)
++{
++	if (!a5touch_wait_irq(i2c)) {
++		if (++m10t_errors <= 8) {
++			printf("M10 TOUCH: I2C %s timeout byte=%u stat=%#x con=%#x\n",
++			    what, n, a5touch_read(i2c, 4), a5touch_read(i2c, 0));
++		}
++		return false;
++	}
++	if (ack && (a5touch_read(i2c, 4) & 1u)) {
++		if (++m10t_errors <= 8) {
++			printf("M10 TOUCH: I2C %s NACK byte=%u stat=%#x\n", what, n, a5touch_read(i2c, 4));
++		}
++		return false;
++	}
++	return true;
++}
++
++/*
++ * One transaction with 0x48: START, address+W, W[0..wn), then a repeated START
++ * (Linux i2c-s3c2410's order: STAT=master-RX, DS=address, STAT|=START, then
++ * release the pending flag), address+R, R[0..rn) with NACK on the last byte,
++ * STOP.  wn == 0 is a plain read, rn == 0 a plain write.
++ */
++static bool
++m10t_xfer(const uint8_t *w, unsigned wn, uint8_t *r, unsigned rn)
++{
++	vm_offset_t i2c = m10t_i2c;
++	bool ok = false;
++	bool started = false;
++	if ((wn == 0 && rn == 0) || wn > 8 || rn > M10T_EVENT * M10T_EVENTS) {
++		return false;
++	}
++	if (!m10t_idle_bus(i2c)) {
++		return false;
++	}
++	a5touch_write(i2c, 0, m10t_con);
++	a5touch_write(i2c, 0x10, 7u);
++	if (wn) {
++		a5touch_write(i2c, 4, 0xd0u);
++		a5touch_write(i2c, 0xc, M10T_ADDR);
++		delay(1);
++		a5touch_write(i2c, 4, 0xf0u);
++		started = true;
++		if (!m10t_step(i2c, true, "write address", 0)) {
++			goto out;
++		}
++		for (unsigned n = 0; n < wn; n++) {
++			a5touch_write(i2c, 0xc, w[n]);
++			delay(1);
++			a5touch_clear_irq(i2c);
++			if (!m10t_step(i2c, true, "write data", n)) {
++				goto out;
++			}
++		}
++		if (rn && !m10t_rs) {
++			a5touch_stop(i2c);
++			started = false;
++			delay(50);
++			if (!m10t_idle_bus(i2c)) {
++				return false;
++			}
++			a5touch_write(i2c, 0, m10t_con);
++		}
++	}
++	if (rn) {
++		a5touch_write(i2c, 4, 0x90u);
++		a5touch_write(i2c, 0xc, M10T_ADDR | 1u);
++		delay(1);
++		a5touch_write(i2c, 4, 0xb0u);
++		if (started) {
++			/* Repeated START: the bus is held until the pending flag is released. */
++			a5touch_clear_irq(i2c);
++		}
++		started = true;
++		if (!m10t_step(i2c, true, "read address", 0)) {
++			goto out;
++		}
++		for (unsigned n = 0; n < rn; n++) {
++			if (n + 1 == rn) {
++				a5touch_write(i2c, 0, a5touch_read(i2c, 0) & ~0x80u);
++			}
++			a5touch_clear_irq(i2c);
++			if (!m10t_step(i2c, false, "read data", n)) {
++				goto out;
++			}
++			r[n] = (uint8_t)a5touch_read(i2c, 0xc);
++		}
++	}
++	ok = true;
++out:
++	if (started) {
++		a5touch_stop(i2c);
++	}
++	return ok;
++}
++
++static bool
++m10t_cmd(uint8_t cmd)
++{
++	return m10t_xfer(&cmd, 1, NULL, 0);
++}
++
++static bool
++m10t_read(uint8_t cmd, uint8_t *buf, unsigned count)
++{
++	for (unsigned attempt = 0; attempt < 3; attempt++) {
++		if (m10t_xfer(&cmd, 1, buf, count)) {
++			return true;
++		}
++		delay(1000);
++	}
++	return false;
++}
++
++static void
++m10t_release_contacts(void)
++{
++	for (unsigned slot = 0; slot < M10T_FINGERS; slot++) {
++		if (m10t_active[slot]) {
++			sweet_hid_touch((int)slot, 0, m10t_x[slot], m10t_y[slot]);
++			m10t_active[slot] = false;
++		}
++	}
++}
++
++/* One 8-byte sec_ts event (Linux s6sy761_handle_coordinates). */
++static void
++m10t_event(const uint8_t *e, int verbose)
++{
++	unsigned b0 = e[0];
++	if (b0 == 0) {
++		return;
++	}
++	if (verbose) {
++		printf("M10 TOUCH: event %02x %02x %02x %02x %02x %02x %02x %02x\n",
++		    e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
++	}
++	if ((b0 & 0x03u) != 0) {
++		return;                 /* status / info event */
++	}
++	unsigned tid = (b0 & 0x3cu) >> 2;
++	if (tid == 0 || tid > M10T_FINGERS) {
++		return;
++	}
++	tid--;
++	unsigned state = b0 >> 6;
++	unsigned x = ((unsigned)e[1] << 4) | ((unsigned)e[3] >> 4);
++	unsigned y = ((unsigned)e[2] << 4) | ((unsigned)e[3] & 0x0fu);
++	if (m10t_max_x != M10T_W) {
++		x = x * M10T_W / m10t_max_x;
++	}
++	if (m10t_max_y != M10T_H) {
++		y = y * M10T_H / m10t_max_y;
++	}
++	if (state == 1 || state == 2) {
++		if (m10t_lines < 64 && (!m10t_active[tid] || state == 1)) {
++			printf("M10 TOUCH: finger %u down x=%u y=%u\n", tid, x, y);
++			m10t_lines++;
++		}
++		m10t_x[tid] = (uint16_t)x;
++		m10t_y[tid] = (uint16_t)y;
++		m10t_active[tid] = true;
++		sweet_hid_touch((int)tid, 1, (int)x, (int)y);
++	} else if (state == 3 && m10t_active[tid]) {
++		if (m10t_lines < 64) {
++			printf("M10 TOUCH: finger %u up\n", tid);
++			m10t_lines++;
++		}
++		m10t_active[tid] = false;
++		sweet_hid_touch((int)tid, 0, m10t_x[tid], m10t_y[tid]);
++	}
++}
++
++static uint16_t
++m10t_be16(const uint8_t *b)
++{
++	return (uint16_t)(((unsigned)b[0] << 8) | b[1]);
++}
++
++static bool
++m10t_hw_init(void)
++{
++	vm_offset_t cmu = ml_io_map(J7T_CMU_PERI_PA, 0x1000);
++	vm_offset_t pins = ml_io_map(M10T_PINS_PA, 0x1000);
++	uint32_t need = J7T_GATE_BUS | M10T_GATE_I2C6;
++	int allow_clk = 1;
++	uint32_t gate, con, pud;
++	uint8_t bs = 0;
++	m10t_alive = ml_io_map(M10T_ALIVE_PA, 0x1000);
++	if (!cmu || !pins || !m10t_alive) {
++		printf("M10 TOUCH: MMIO mapping failed\n");
++		return false;
++	}
++	(void)PE_parse_boot_argn("m10touch_clk", &allow_clk, sizeof(allow_clk));
++	gate = a5touch_read(cmu, J7T_GATE_REG);
++	printf("M10 TOUCH: CMU_PERI gate %#x (need %#x)\n", gate, need);
++	if ((gate & need) != need) {
++		if (!allow_clk) {
++			printf("M10 TOUCH: I2C6 clock gate off and m10touch_clk=0; giving up\n");
++			return false;
++		}
++		a5touch_write(cmu, J7T_GATE_REG, gate | need);
++		delay(100);
++		gate = a5touch_read(cmu, J7T_GATE_REG);
++		printf("M10 TOUCH: CMU_PERI gate now %#x\n", gate);
++		if ((gate & need) != need) {
++			printf("M10 TOUCH: I2C6 clock gate did not enable; giving up\n");
++			return false;
++		}
++	}
++	con = a5touch_read(pins, 0);
++	pud = a5touch_read(pins, 8);
++	printf("M10 TOUCH: GPC2 con=%#x dat=%#x pud=%#x; GPA0 con=%#x dat=%#x\n", con,
++	    a5touch_read(pins, 4), pud, a5touch_read(m10t_alive, 0x40), a5touch_read(m10t_alive, 0x44));
++	/* GPC2-0/1 = SDA/SCL: function 2 (4-bit CON fields), no pull (2-bit PUD
++	 * fields), as Linux i2c6_bus; GPC2-2/3 untouched. */
++	a5touch_write(pins, 8, pud & ~0xfu);
++	a5touch_write(pins, 0, (con & ~0xffu) | 0x22u);
++	delay(100);
++	m10t_i2c = ml_io_map(M10T_I2C_PA, 0x1000);
++	if (!m10t_i2c) {
++		printf("M10 TOUCH: I2C mapping failed\n");
++		return false;
++	}
++	printf("M10 TOUCH: I2C6 con=%#x stat=%#x lc=%#x\n", a5touch_read(m10t_i2c, 0),
++	    a5touch_read(m10t_i2c, 4), a5touch_read(m10t_i2c, 0x10));
++	if (!m10t_read(0x55, &bs, 1)) {
++		printf("M10 TOUCH: no answer from 0x48 (boot status)\n");
++		return false;
++	}
++	printf("M10 TOUCH: boot status %#x\n", bs);
++	if (bs != 0x20u) {
++		printf("M10 TOUCH: not in application mode, software reset\n");
++		(void)m10t_cmd(0x12);
++		m10t_sleep_ms(300);
++		if (!m10t_read(0x55, &bs, 1) || bs != 0x20u) {
++			printf("M10 TOUCH: boot status %#x after reset; giving up\n", bs);
++			return false;
++		}
++	}
++	{
++		uint8_t id[3] = {0, 0, 0};
++		uint8_t pi[11];
++		if (m10t_read(0x52, id, 3)) {
++			printf("M10 TOUCH: device id %02x %02x %02x\n", id[0], id[1], id[2]);
++		}
++		if (m10t_read(0x23, pi, sizeof(pi))) {
++			unsigned mx = m10t_be16(pi), my = m10t_be16(pi + 2);
++			printf("M10 TOUCH: panel info max x=%u y=%u tx=%u\n", mx, my, pi[8]);
++			if (mx >= 100 && mx <= 8192 && my >= 100 && my <= 8192) {
++				m10t_max_x = mx;
++				m10t_max_y = my;
++			}
++		}
++	}
++	(void)m10t_cmd(0x62);                  /* clear event stack */
++	{
++		uint8_t tf[3] = {0x30, 0x01, 0x00};    /* touch function = touch */
++		(void)m10t_xfer(tf, 3, NULL, 0);
++	}
++	if (!m10t_cmd(0x10)) {                  /* sense on */
++		printf("M10 TOUCH: sense on failed\n");
++		return false;
++	}
++	printf("M10 TOUCH: sensing, scale %ux%u -> %ux%u\n", m10t_max_x, m10t_max_y, M10T_W, M10T_H);
++	return true;
++}
++
++static void
++m10t_thread(void *arg, wait_result_t result)
++{
++	int verbose = 0;
++	unsigned bad = 0;
++	unsigned quiet = 0;
++	static uint8_t ev[M10T_EVENT * M10T_EVENTS];
++	(void)arg;
++	(void)result;
++	(void)PE_parse_boot_argn("m10touch_log", &verbose, sizeof(verbose));
++	if (!m10t_hw_init()) {
++		thread_terminate_self();
++		return;
++	}
++	printf("M10 TOUCH: worker running\n");
++	for (;;) {
++		/* Attention is active low; also look every ~200 ms in case it is not wired. */
++		bool attn = !(a5touch_read(m10t_alive, 0x44) & M10T_IRQ_BIT);
++		if (!attn && ++quiet < 25) {
++			m10t_sleep_ms(8);
++			continue;
++		}
++		quiet = 0;
++		if (!m10t_read(0x60, ev, M10T_EVENT)) {
++			if (++bad >= 50) {
++				printf("M10 TOUCH: too many I2C failures, worker stopped\n");
++				break;
++			}
++			m10t_sleep_ms(20);
++			continue;
++		}
++		bad = 0;
++		if (ev[0]) {
++			unsigned n = 1;
++			unsigned left = ev[7] & 0x3fu;
++			if (left > M10T_EVENTS - 1) {
++				left = 0;
++			}
++			if (left && m10t_read(0x61, ev + M10T_EVENT, left * M10T_EVENT)) {
++				n += left;
++			}
++			for (unsigned i = 0; i < n; i++) {
++				if (!ev[i * M10T_EVENT]) {
++					break;
++				}
++				m10t_event(ev + i * M10T_EVENT, verbose);
++			}
++		}
++		m10t_sleep_ms(attn ? 4 : 8);
++	}
++	m10t_release_contacts();
++	thread_terminate_self();
++}
++
++static void
++m10touch_start(void)
++{
++	thread_t thread;
++	int pri = 28;
++	int div = 1;
++	int rs = 1;
++	(void)PE_parse_boot_argn("j7touch_pri", &pri, sizeof(pri));
++	(void)PE_parse_boot_argn("m10touch_div", &div, sizeof(div));
++	(void)PE_parse_boot_argn("m10touch_rs", &rs, sizeof(rs));
++	if (pri < 4 || pri > 80) {
++		pri = 28;
++	}
++	if (div < 0 || div > 15) {
++		div = 1;
++	}
++	m10t_con = 0xe0u | (unsigned)div;
++	m10t_rs = rs != 0;
++	printf("M10 TOUCH: I2C6 0x48, thread priority %d, CON %#x, %s\n", pri, m10t_con,
++	    m10t_rs ? "repeated start" : "stop+start");
++	if (kernel_thread_start_priority(m10t_thread, NULL, pri, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("M10 TOUCH: thread start failed\n");
++	}
++}
++
+ void
+ a5xelte_touch_probe(void)
+ {
+@@ -1272,7 +1691,13 @@ a5xelte_touch_probe(void)
+ 		int j7hw = 0;
+ 		(void)PE_parse_boot_argn("j7hw", &j7hw, sizeof(j7hw));
+ 		if (j7hw) {
+-			j7prime_touch_start();
++			int m10 = 0;
++			(void)PE_parse_boot_argn("m10touch", &m10, sizeof(m10));
++			if (m10) {
++				m10touch_start();
++			} else {
++				j7prime_touch_start();
++			}
+ 			return;
+ 		}
+ 	}

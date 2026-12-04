@@ -107,3 +107,28 @@ checked against the log file's list (never its header). Off-device: 8193 log sec
 through the guard, header and root-with-root-read-only writes refused, overlapping files
 rejected, e2fsck clean, `readlog` decodes the ring.
 
+### Results (2026-12-02/04)
+
+- `a5fb_noconsole=1`: the Apple logo drawn by backboardd (720x1520 surfaces, `SWEET FB: swap`).
+- `cpus=8`: `8/8 CPUs initialized` (cpu4..7 MPIDR 0x100..0x103, PSCI CPU_ON rc=0).
+- `j7nospawn=bluetoothd,fairplayd.H2,...`: the respawn loop is gone; PosterBoard runs (one SIGTRAP,
+  relaunched), the lock screen and the home screen appear, Power/Volume reach SpringBoard and
+  animations run at up to 17 fps. Slow: CPU at 900 MHz (bootloader setting; raising it needs a
+  voltage change, not done), no GPU, first-boot work.
+
+## Touch (patch 0904, `m10touch=1`)
+
+The panel's TDDI controller speaks Samsung sec_ts (Linux `s6sy761` commands) on I2C6
+(0x13890000, S3C2440 layout), address 0x48, attention on GPA0-6 (active low); supplies LDO30/LDO34
+are the panel's, already on. The driver sets only the I2C6 clock gate (CMU_PERI 0x810 bit 19, plus
+bit 3) if clear and GPC2-0/1 to I2C function with no pull; reads boot status (0x55, expects 0x20,
+software reset 0x12 only otherwise), device id (0x52), panel info (0x23, scales to 720x1520),
+clears the event stack (0x62), sets touch function (0x30 = 1) and sense on (0x10). A worker polls the
+attention line every 8 ms (and reads anyway every ~200 ms), reads one event (0x60) plus the rest
+(0x61) and feeds `sweet_hid_touch()` with press/move/release. Transactions use a repeated START
+in Linux i2c-s3c2410's register order (`m10touch_rs=0` falls back to STOP + START).
+Checked off-device against a model of the controller and of the chip: the bus sequence
+(`S(90) W55 Sr(91) R20n P`, multi-byte reads NACK the last byte), the event decoding and the
+register writes (only GPC2-0/1 nibbles change). Keep `j7touch=0`: the J7 touch bus (I2C1) is the
+M10's backlight bus.
+
