@@ -188,3 +188,21 @@ Off-device the real driver runs against a register-level model of the host and t
 write-back cache model: 400 random strategy reads match the disk (physical addresses above
 4 GiB, so des5/des7 matter), and removing any one of the cache operations makes the self-test
 fail. Injected DU, card errors, hangs, stuck OWN bits and data corruption all end in correct data.
+
+**Device result.** It works on the first try: `DMA host ctrl=0 bmod=282 fifoth=201f0020
+idsts=0/3 ... mps=0/0/f1` (the SMU was already open, nothing was written), `DMA closes descriptors
+without RI (idsts=0)` (with IDINTEN at 0 the RI bit does not latch, so completing on the OWN bits
+was needed), `self-test 6 runs ok`, `reads DMA`; the 16 verified runs matched and there were no
+DMA errors. Reads went from 14.7 to 33.5 MB/s: in the first 13 ten-second windows the boot read
+2574 MiB instead of 1639. With `m10homekey=2`, Volume Down arrives as HID usage 0x40 (Menu) and
+unlocks the iPhone 8 Plus lock screen: the home screen and its icons are up.
+
+## Where the CPU goes (patch 0908)
+
+The UI is drawn by the CPU (900 MHz, no GPU), at 3 to 10 frames per second. Before changing the
+renderer, `bsd/dev/a5xelte_top.c` measures who uses the CPU: every `a5top=N` seconds (default 10,
+`0` = off; started with the log file) one line names the six biggest CPU users of the interval
+(user + system time from `fill_taskprocinfo`, summed over all cores), their pageins, the process
+that read the most from storage, and kernel_task separately:
+
+`A5XELTE TOP 10.0s: cpu 15.1s/80s pi 1086: backboardd 7.2s 31pi, SpringBoard 3.0s, ...; most pi searchd 812pi; kernel 2.1s`

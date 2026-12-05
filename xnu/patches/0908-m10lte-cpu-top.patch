@@ -1,0 +1,262 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index b8f60e9..9b193b5 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -107,6 +107,7 @@ bsd/dev/memdev.c			standard
+ bsd/dev/sweet_ufs.c			standard
+ bsd/dev/a5xelte_emmc.c			standard
+ bsd/dev/a5xelte_battery.c			standard
++bsd/dev/a5xelte_top.c			standard
+ bsd/dev/herolte_ufs.c			standard
+ bsd/dev/herolte_touch.c			standard
+ bsd/dev/herolte_battery.c		standard
+diff --git a/bsd/dev/a5xelte_emmc.c b/bsd/dev/a5xelte_emmc.c
+index 535fdb6..3f23cd9 100644
+--- a/bsd/dev/a5xelte_emmc.c
++++ b/bsd/dev/a5xelte_emmc.c
+@@ -49,6 +49,7 @@
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern vm_offset_t ml_vtophys(vm_offset_t vaddr);
+ extern void flush_dcache(vm_offset_t addr, unsigned count, int phys);
++extern void a5xelte_top_start(void);
+ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void thread_deallocate(thread_t);
+ extern int hz;
+@@ -1951,6 +1952,9 @@ a5xelte_emmc_rootdev(dev_t *dev)
+ 		    emmc_fastw ? "multi-block" : "single",
+ 		    emmc_run);
+ 		emmc_log_start();
++		if (emmc_log_enabled) {
++			a5xelte_top_start(); /* CPU monitor lines (a5top=N, bsd/dev/a5xelte_top.c) */
++		}
+ 	}
+ 	*dev = emmc_bdev;
+ 	return 0;
+diff --git a/bsd/dev/a5xelte_top.c b/bsd/dev/a5xelte_top.c
+new file mode 100644
+index 0000000..408374e
+--- /dev/null
++++ b/bsd/dev/a5xelte_top.c
+@@ -0,0 +1,222 @@
++/*
++ * A5XELTE CPU monitor ("top" in the console log).
++ *
++ * With no GPU the iOS UI is drawn by the CPU, so a slow screen can be the renderer
++ * (backboardd), the app, or background daemons taking the CPU or the storage away from it.
++ * Every a5top=N seconds (default 10, 0 = off) one line names the processes that used the most
++ * CPU during the interval, and how many pages each read from storage (pageins):
++ *
++ *   A5XELTE TOP 10.0s: cpu 23.1s/80s pi 812: backboardd 7.2s 31pi, SpringBoard 3.0s, ...;
++ *   most pi searchd 640pi; kernel 2.1s
++ *
++ * CPU seconds are summed over all cores (8 cores x 10 s = 80 s); "kernel" is kernel_task
++ * (pid 0) and is not part of the total. Lines are printed only while something runs. Started
++ * with the console log file (a5log=1), so it costs nothing otherwise.
++ */
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/proc.h>
++#include <sys/proc_internal.h>
++#include <sys/bsdtask_info.h>
++#include <stdarg.h>
++#include <libkern/libkern.h>
++#include <kern/clock.h>
++#include <mach/mach_time.h>
++#include <pexpert/pexpert.h>
++
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern unsigned int ml_get_cpu_count(void);
++extern int hz;
++
++void a5xelte_top_start(void);
++
++#define A5TOP_MAX   1024u
++#define A5TOP_SHOW  6u
++#define A5TOP_LINE  512u
++
++struct a5top_ent {
++	int pid;
++	int32_t pageins;
++	uint64_t cpu;           /* user + system, mach time units */
++	char name[20];
++};
++
++static struct a5top_ent a5top_prev[A5TOP_MAX], a5top_cur[A5TOP_MAX];
++static uint64_t a5top_dcpu[A5TOP_MAX];
++static int32_t a5top_dpi[A5TOP_MAX];
++static unsigned a5top_nprev, a5top_ncur;
++static uint32_t a5top_secs = 10;
++static int a5top_chan;
++
++static int
++a5top_proc(proc_t p, __unused void *arg)
++{
++	struct proc_taskinfo_internal info;
++	task_t task;
++
++	if (a5top_ncur >= A5TOP_MAX || proc_exiting(p)) {
++		return PROC_RETURNED;
++	}
++	task = proc_task(p);
++	if (task == TASK_NULL) {
++		return PROC_RETURNED;
++	}
++	bzero(&info, sizeof(info));
++	fill_taskprocinfo(task, &info);
++	struct a5top_ent *e = &a5top_cur[a5top_ncur++];
++	e->pid = proc_pid(p);
++	e->cpu = info.pti_total_user + info.pti_total_system;
++	e->pageins = info.pti_pageins;
++	strlcpy(e->name, proc_best_name(p), sizeof(e->name));
++	return PROC_RETURNED;
++}
++
++/* Append to line[], never past its end (snprintf returns the untruncated length). */
++static void a5top_add(char *line, size_t *used, const char *fmt, ...) __printflike(3, 4);
++static void
++a5top_add(char *line, size_t *used, const char *fmt, ...)
++{
++	va_list ap;
++	size_t left = A5TOP_LINE - *used;
++	if (left <= 1) {
++		return;
++	}
++	va_start(ap, fmt);
++	int n = vsnprintf(line + *used, left, fmt, ap);
++	va_end(ap);
++	if (n > 0) {
++		*used += MIN((size_t)n, left - 1);
++	}
++}
++
++/* Mach time -> "1.2s" (tenths of a second). */
++static void
++a5top_secs_fmt(char *out, size_t len, uint64_t abs)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(abs, &ns);
++	uint64_t tenths = (ns + 50000000ull) / 100000000ull;
++	(void)snprintf(out, len, "%llu.%llus", tenths / 10u, tenths % 10u);
++}
++
++static void
++a5top_report(uint64_t elapsed)
++{
++	char line[A5TOP_LINE], t[24];
++	size_t used = 0;
++	uint64_t total = 0, kernel = 0;
++	int64_t pi_total = 0;
++
++	/* Deltas against the previous sample (same pid and name; a new process counts from 0). */
++	for (unsigned i = 0; i < a5top_ncur; i++) {
++		const struct a5top_ent *c = &a5top_cur[i];
++		uint64_t cpu0 = 0;
++		int32_t pi0 = 0;
++		for (unsigned j = 0; j < a5top_nprev; j++) {
++			const struct a5top_ent *o = &a5top_prev[j];
++			if (o->pid == c->pid && strncmp(o->name, c->name, sizeof(o->name)) == 0) {
++				cpu0 = o->cpu;
++				pi0 = o->pageins;
++				break;
++			}
++		}
++		a5top_dcpu[i] = c->cpu >= cpu0 ? c->cpu - cpu0 : c->cpu;
++		a5top_dpi[i] = c->pageins >= pi0 ? c->pageins - pi0 : c->pageins;
++		if (c->pid == 0) {
++			kernel = a5top_dcpu[i];
++		} else {
++			total += a5top_dcpu[i];
++			pi_total += a5top_dpi[i];
++		}
++	}
++	if (total == 0 && pi_total == 0) {
++		return;
++	}
++	unsigned ncpu = ml_get_cpu_count();
++	uint64_t ns;
++	absolutetime_to_nanoseconds(elapsed, &ns);
++	line[0] = '\0';
++	a5top_add(line, &used, "A5XELTE TOP %llu.%llus: cpu ", ns / 1000000000ull,
++	    (ns / 100000000ull) % 10u);
++	a5top_secs_fmt(t, sizeof(t), total);
++	a5top_add(line, &used, "%s/%llus pi %lld:", t,
++	    (ns * (ncpu ? ncpu : 1u) + 500000000ull) / 1000000000ull, pi_total);
++	/* The A5TOP_SHOW biggest CPU users (pageins break ties), pid 0 excluded. */
++	for (unsigned k = 0; k < A5TOP_SHOW; k++) {
++		unsigned best = A5TOP_MAX;
++		for (unsigned i = 0; i < a5top_ncur; i++) {
++			if (a5top_cur[i].pid == 0 || (a5top_dcpu[i] == 0 && a5top_dpi[i] == 0)) {
++				continue;
++			}
++			if (best == A5TOP_MAX || a5top_dcpu[i] > a5top_dcpu[best] ||
++			    (a5top_dcpu[i] == a5top_dcpu[best] && a5top_dpi[i] > a5top_dpi[best])) {
++				best = i;
++			}
++		}
++		if (best == A5TOP_MAX) {
++			break;
++		}
++		a5top_secs_fmt(t, sizeof(t), a5top_dcpu[best]);
++		a5top_add(line, &used, "%s %s %s", k ? "," : "", a5top_cur[best].name, t);
++		if (a5top_dpi[best]) {
++			a5top_add(line, &used, " %dpi", a5top_dpi[best]);
++		}
++		a5top_dcpu[best] = 0;
++		a5top_dpi[best] = 0;
++	}
++	/* The process that read the most from storage, if the CPU list left it out. */
++	unsigned most = A5TOP_MAX;
++	for (unsigned i = 0; i < a5top_ncur; i++) {
++		if (a5top_cur[i].pid != 0 && a5top_dpi[i] > 0 &&
++		    (most == A5TOP_MAX || a5top_dpi[i] > a5top_dpi[most])) {
++			most = i;
++		}
++	}
++	if (most != A5TOP_MAX) {
++		a5top_add(line, &used, "; most pi %s %dpi", a5top_cur[most].name, a5top_dpi[most]);
++	}
++	a5top_secs_fmt(t, sizeof(t), kernel);
++	a5top_add(line, &used, "; kernel %s", t);
++	printf("%s\n", line);
++}
++
++static void
++a5top_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint64_t last = mach_absolute_time();
++
++	for (;;) {
++		(void)tsleep(&a5top_chan, PZERO, "a5top", (int)a5top_secs * hz);
++		a5top_ncur = 0;
++		proc_iterate(PROC_ALLPROCLIST, a5top_proc, NULL, NULL, NULL);
++		uint64_t now = mach_absolute_time();
++		a5top_report(now - last);
++		last = now;
++		memcpy(a5top_prev, a5top_cur, sizeof(a5top_cur[0]) * a5top_ncur);
++		a5top_nprev = a5top_ncur;
++	}
++}
++
++void
++a5xelte_top_start(void)
++{
++	static bool started;
++	uint32_t secs = 10;
++	thread_t thread;
++
++	if (started) {
++		return;
++	}
++	(void)PE_parse_boot_argn("a5top", &secs, sizeof(secs));
++	if (secs == 0 || secs > 3600) {
++		return;
++	}
++	a5top_secs = secs;
++	started = true;
++	if (kernel_thread_start(a5top_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_A5XELTE */
