@@ -1,0 +1,505 @@
+diff --git a/bsd/dev/a5xelte_emmc.c b/bsd/dev/a5xelte_emmc.c
+index f78c7c8..535fdb6 100644
+--- a/bsd/dev/a5xelte_emmc.c
++++ b/bsd/dev/a5xelte_emmc.c
+@@ -21,6 +21,9 @@
+  * same kind, emmclogfile=<sector> (made the same way, at least 4 MiB + 512
+  * bytes after its header), instead of the SYSTEM partition. Its extents must
+  * not overlap the root file's; log writes are checked against its list.
++ *
++ * emmcdma=1 (opt-in) moves root reads to the host's DMA engine (IDMAC) after
++ * a PIO/DMA self-test; writes always stay PIO. See emmc_read_sectors_dma_once.
+  * The host register map and FIFO width rules follow the working downstream
+  * dw_mmc / dw_mmc-exynos driver for the SM-A510F.
+  */
+@@ -44,6 +47,8 @@
+ #include <machine/atomic.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern vm_offset_t ml_vtophys(vm_offset_t vaddr);
++extern void flush_dcache(vm_offset_t addr, unsigned count, int phys);
+ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void thread_deallocate(thread_t);
+ extern int hz;
+@@ -387,10 +392,313 @@ out:
+ 	return error;
+ }
+ 
+-/* Read nsect (<= EMMC_MAX_RUN) consecutive sectors. Never worse than the single-sector path:
+- * with emmcfast off, or after any CMD18 failure, it falls back to it sector by sector. */
++/*
++ * Opt-in DMA reads (boot-arg emmcdma=1, which also turns emmcfast on). The host's own DMA
++ * engine (IDMAC, 64-bit descriptors here: HCON bit 27) moves the CMD18 data into a static
++ * bounce buffer, so the CPU no longer drains the FIFO word by word (about 15 MB/s on the M10,
++ * ios-log5). U-Boot hands the host over in IDMAC mode (CTRL bit 25), so its DMA path and the
++ * protection unit in front of it (SMU) already work. The sequence follows Linux dw_mmc
++ * (idmac_init, prepare_desc, start_dma, stop_dma) and dw_mmc-exynos (exynos7870 SMU).
++ * Writes stay PIO. DMA is switched on only after a self-test reads the same root sectors with
++ * PIO and with DMA and gets the same bytes; the first emmcdmaverify=N runs (default 16) are
++ * compared with PIO again; a DMA error falls back to PIO for that request, a data mismatch or
++ * three errors turn DMA off for the rest of the boot.
++ */
++#define EMMC_FIFOTH      0x04cu
++#define EMMC_BMOD        0x080u
++#define EMMC_PLDMND      0x084u
++#define EMMC_DBADDRL     0x088u
++#define EMMC_DBADDRU     0x08cu
++#define EMMC_IDSTS64     0x090u
++#define EMMC_IDINTEN64   0x094u
++#define EMMC_MPSBEGIN0   0x1200u
++#define EMMC_MPSEND0     0x1204u
++#define EMMC_MPSCTRL0    0x120cu
++#define CTRL_DMA_RESET   (1u << 2)
++#define HCON_ADDR64      (1u << 27)
++#define BMOD_SWRESET     (1u << 0)
++#define BMOD_FB          (1u << 1)
++#define BMOD_DSL         (0x1fu << 2)
++#define BMOD_ENABLE      (1u << 7)
++#define IDSTS_TI         (1u << 0)
++#define IDSTS_RI         (1u << 1)
++#define IDSTS_FBE        (1u << 2)
++#define IDSTS_DU         (1u << 4)
++#define IDSTS_CES        (1u << 5)
++#define IDSTS_NI         (1u << 8)
++#define IDSTS_AI         (1u << 9)
++#define IDSTS_ALL        (IDSTS_TI | IDSTS_RI | IDSTS_FBE | IDSTS_DU | IDSTS_CES | \
++	                  IDSTS_NI | IDSTS_AI)
++#define DES0_DIC         (1u << 1)
++#define DES0_LD          (1u << 2)
++#define DES0_FD          (1u << 3)
++#define DES0_CH          (1u << 4)
++#define DES0_CES         (1u << 30)
++#define DES0_OWN         (1u << 31)
++#define MPSCTRL_VALID    (1u << 0)
++#define MPSCTRL_NS_WRITE (1u << 4)
++#define MPSCTRL_NS_READ  (1u << 5)
++#define MPSCTRL_S_WRITE  (1u << 6)
++/* Linux dw_mci_adjust_fifoth() for 512-byte blocks on a 64-bit FIFO of 64 (or 128) entries:
++ * bursts of 32 transfers, RX watermark 31, TX watermark 32. */
++#define EMMC_DMA_FIFOTH  ((4u << 28) | (31u << 16) | 32u)
++
++struct emmc_idmac_desc {
++	uint32_t des0;  /* OWN, CES, CH, FD, LD, DIC */
++	uint32_t des1;
++	uint32_t des2;  /* buffer 1 size, bits 12:0 */
++	uint32_t des3;
++	uint32_t des4;  /* buffer 1 address, low 32 bits */
++	uint32_t des5;  /* buffer 1 address, high 32 bits */
++	uint32_t des6;  /* next descriptor, low 32 bits */
++	uint32_t des7;  /* next descriptor, high 32 bits */
++};
++
++#define EMMC_DMA_BYTES   (EMMC_RUN_LIMIT * 512u)
++#define EMMC_DMA_CHUNK   4096u /* Linux DW_MCI_DESC_DATA_LENGTH */
++#define EMMC_DMA_NDESC   (EMMC_DMA_BYTES / EMMC_DMA_CHUNK)
++#define EMMC_DMA_CHECK   16u   /* sectors compared with PIO at a time */
++static uint8_t emmc_dma_buf[EMMC_DMA_BYTES] __attribute__((aligned(16384)));
++static struct emmc_idmac_desc emmc_dma_desc[EMMC_DMA_NDESC] __attribute__((aligned(1024)));
++static uint8_t emmc_dma_check[EMMC_DMA_CHECK * 512u] __attribute__((aligned(64)));
++static uint64_t emmc_dma_buf_pa[EMMC_DMA_NDESC];
++static uint64_t emmc_dma_desc_pa;
++static bool emmc_dma_wanted;
++static bool emmc_dma;
++static bool emmc_dma_smu = true;
++static uint32_t emmc_dma_verify = 16;
++static uint32_t emmc_dma_sleep_us = 50;
++static unsigned emmc_dma_errors;
++
++/* Physical addresses of the descriptors and of every 4 KiB piece of the bounce buffer. */
++static bool
++emmc_dma_addresses(void)
++{
++	vm_offset_t va = (vm_offset_t)emmc_dma_desc;
++	uint64_t pa = ml_vtophys(va);
++
++	if (pa == 0 || (pa & 1023u) ||
++	    ml_vtophys(va + sizeof(emmc_dma_desc) - 1u) != pa + sizeof(emmc_dma_desc) - 1u) {
++		printf("A5XELTE eMMC: DMA descriptors va=%lx pa=%llx unusable\n",
++		    (unsigned long)va, (unsigned long long)pa);
++		return false;
++	}
++	emmc_dma_desc_pa = pa;
++	for (uint32_t i = 0; i < EMMC_DMA_NDESC; i++) {
++		va = (vm_offset_t)emmc_dma_buf + (vm_offset_t)i * EMMC_DMA_CHUNK;
++		pa = ml_vtophys(va);
++		if (pa == 0 || (pa & (EMMC_DMA_CHUNK - 1u)) ||
++		    ml_vtophys(va + EMMC_DMA_CHUNK - 1u) != pa + EMMC_DMA_CHUNK - 1u) {
++			printf("A5XELTE eMMC: DMA buffer page %u va=%lx pa=%llx unusable\n",
++			    i, (unsigned long)va, (unsigned long long)pa);
++			return false;
++		}
++		emmc_dma_buf_pa[i] = pa;
++	}
++	return true;
++}
++
++/* One descriptor per 4 KiB of the transfer, chained (CH) through des6/des7, like
++ * dw_mci_prepare_desc(): the first gets FD, the last LD with CH and DIC cleared. Unused
++ * descriptors are left without OWN, so a runaway engine stops with "descriptor unavailable". */
++static uint32_t
++emmc_dma_build(uint32_t bytes)
++{
++	uint32_t n = (bytes + EMMC_DMA_CHUNK - 1u) / EMMC_DMA_CHUNK;
++
++	for (uint32_t i = 0; i < EMMC_DMA_NDESC; i++) {
++		struct emmc_idmac_desc *d = &emmc_dma_desc[i];
++		uint64_t next = emmc_dma_desc_pa +
++		    (uint64_t)sizeof(*d) * ((i + 1u) % EMMC_DMA_NDESC);
++		uint32_t len = i < n ? MIN(bytes - i * EMMC_DMA_CHUNK, EMMC_DMA_CHUNK) : 0;
++
++		d->des1 = 0;
++		d->des2 = len & 0x1fffu;
++		d->des3 = 0;
++		d->des4 = (uint32_t)emmc_dma_buf_pa[i];
++		d->des5 = (uint32_t)(emmc_dma_buf_pa[i] >> 32);
++		d->des6 = (uint32_t)next;
++		d->des7 = (uint32_t)(next >> 32);
++		d->des0 = i < n ? (DES0_OWN | DES0_DIC | DES0_CH) : 0;
++	}
++	emmc_dma_desc[0].des0 |= DES0_FD;
++	emmc_dma_desc[n - 1u].des0 = (emmc_dma_desc[n - 1u].des0 & ~(DES0_CH | DES0_DIC)) |
++	    DES0_LD;
++	flush_dcache((vm_offset_t)emmc_dma_desc, sizeof(emmc_dma_desc), 0);
++	return n;
++}
++
+ static int
+-emmc_read_sectors(uint32_t lba, uint32_t nsect, uint8_t *out)
++emmc_ctrl_reset(uint32_t bits)
++{
++	emmc_wr(EMMC_CTRL, emmc_rd(EMMC_CTRL) | bits);
++	for (unsigned i = 0; i < 1000000; i++) {
++		if (!(emmc_rd(EMMC_CTRL) & bits)) {
++			return 0;
++		}
++	}
++	return ETIMEDOUT;
++}
++
++/* dw_mci_idmac_stop_dma(): leave IDMAC mode and reset the engine. */
++static void
++emmc_dma_stop(void)
++{
++	emmc_wr(EMMC_CTRL, emmc_rd(EMMC_CTRL) & ~(CTRL_USE_IDMAC | CTRL_DMA_ENABLE));
++	(void)emmc_ctrl_reset(CTRL_DMA_RESET);
++	emmc_wr(EMMC_BMOD, (emmc_rd(EMMC_BMOD) & ~(BMOD_ENABLE | BMOD_FB)) | BMOD_SWRESET);
++	emmc_wr(EMMC_IDSTS64, IDSTS_ALL);
++}
++
++/*
++ * After the data phase: wait until the engine has closed every descriptor of the transfer. It
++ * clears OWN in each one it has finished and writes that back asynchronously (Linux's
++ * dw_mci_prepare_desc() waits for it too). It also sets RI, but IDINTEN stays 0 here so the
++ * host never raises an interrupt XNU has no handler for, and RI may need that enable.
++ */
++static bool emmc_dma_no_ri_logged;
++
++static int
++emmc_dma_wait_closed(uint32_t ndesc, uint32_t lba, uint32_t nsect)
++{
++	for (unsigned tries = 0;; tries++) {
++		uint32_t own = 0, ids = emmc_rd(EMMC_IDSTS64);
++
++		if (ids & (IDSTS_FBE | IDSTS_DU | IDSTS_CES)) {
++			printf("A5XELTE eMMC: DMA engine error lba=%u n=%u idsts=%x\n", lba, nsect, ids);
++			return EIO;
++		}
++		flush_dcache((vm_offset_t)emmc_dma_desc, ndesc * (unsigned)sizeof(emmc_dma_desc[0]), 0);
++		for (uint32_t i = 0; i < ndesc; i++) {
++			uint32_t des0 = ((volatile struct emmc_idmac_desc *)&emmc_dma_desc[i])->des0;
++			if (des0 & DES0_CES) {
++				printf("A5XELTE eMMC: DMA descriptor %u card error des0=%x lba=%u\n",
++				    i, des0, lba);
++				return EIO;
++			}
++			own |= des0 & DES0_OWN;
++		}
++		if (!own) {
++			if (!(ids & IDSTS_RI) && !emmc_dma_no_ri_logged) {
++				emmc_dma_no_ri_logged = true;
++				printf("A5XELTE eMMC: DMA closes descriptors without RI (idsts=%x)\n", ids);
++			}
++			return 0;
++		}
++		if (tries == 2000) {
++			printf("A5XELTE eMMC: DMA descriptors still owned after CMD18 lba=%u n=%u idsts=%x\n",
++			    lba, nsect, ids);
++			return EIO;
++		}
++		delay(1);
++	}
++}
++
++/* One CMD18 of nsect sectors through the IDMAC. out == NULL leaves the data in emmc_dma_buf. */
++static int
++emmc_read_sectors_dma_once(uint32_t lba, uint32_t nsect, uint8_t *out)
++{
++	uint32_t bytes = nsect * 512u, ndesc, ctrl, ints, fifoth, rint = 0, ids = 0;
++	uint64_t deadline;
++	int error = 0;
++
++	if (nsect == 0 || nsect > EMMC_RUN_LIMIT || emmc_dma_desc_pa == 0) {
++		return EINVAL;
++	}
++	if (!(emmc_rd(EMMC_PWREN) & 1u) || !(emmc_rd(EMMC_CLKENA) & 1u)) {
++		return ENXIO;
++	}
++	if (emmc_rd(EMMC_STATUS) & STATUS_BUSY) {
++		return EBUSY;
++	}
++	ndesc = emmc_dma_build(bytes);
++	/* Clean and invalidate: no dirty line of the buffer may be written back over the data. */
++	flush_dcache((vm_offset_t)emmc_dma_buf, bytes, 0);
++	__builtin_arm_dsb(0xf); /* DSB SY */
++
++	ctrl = emmc_rd(EMMC_CTRL) & ~(CTRL_INT_ENABLE | CTRL_DMA_ENABLE | CTRL_USE_IDMAC);
++	ints = emmc_rd(EMMC_INTMASK);
++	fifoth = emmc_rd(EMMC_FIFOTH);
++	emmc_wr(EMMC_INTMASK, 0);
++	emmc_wr(EMMC_CTRL, ctrl);
++	if (emmc_ctrl_reset(CTRL_FIFO_RESET | CTRL_DMA_RESET)) {
++		error = ETIMEDOUT;
++		goto out;
++	}
++	emmc_wr(EMMC_BMOD, (emmc_rd(EMMC_BMOD) & ~(BMOD_ENABLE | BMOD_FB | BMOD_DSL)) |
++	    BMOD_SWRESET);
++	emmc_wr(EMMC_IDSTS64, IDSTS_ALL);
++	emmc_wr(EMMC_IDINTEN64, 0);
++	emmc_wr(EMMC_DBADDRL, (uint32_t)emmc_dma_desc_pa);
++	emmc_wr(EMMC_DBADDRU, (uint32_t)(emmc_dma_desc_pa >> 32));
++	emmc_wr(EMMC_FIFOTH, EMMC_DMA_FIFOTH);
++	emmc_wr(EMMC_TMOUT, 0x573177ffu);
++	emmc_wr(EMMC_BLKSIZ, 512);
++	emmc_wr(EMMC_BYTCNT, bytes);
++	emmc_wr(EMMC_RINTSTS, 0xffffffffu);
++	emmc_wr(EMMC_CTRL, emmc_rd(EMMC_CTRL) | CTRL_DMA_ENABLE | CTRL_USE_IDMAC);
++	__builtin_arm_dsb(0xf);
++	emmc_wr(EMMC_BMOD, emmc_rd(EMMC_BMOD) | BMOD_ENABLE | BMOD_FB);
++	emmc_wr(EMMC_PLDMND, 1);
++	emmc_wr(EMMC_CMDARG, lba);
++	uint32_t command = CMD_START | CMD_WAIT_DATA | CMD_DATA | CMD_RESP_CRC |
++	    CMD_RESP | CMD_SEND_STOP | 18u;
++	if ((emmc_rd(EMMC_CLKSEL) >> 16) & 7u) {
++		command |= CMD_HOLD;
++	}
++	emmc_wr(EMMC_CMD, command);
++
++	nanoseconds_to_absolutetime((500ull + 2ull * nsect) * 1000000ull, &deadline);
++	deadline += mach_absolute_time();
++	for (unsigned i = 0;; i++) {
++		rint = emmc_rd(EMMC_RINTSTS);
++		ids = emmc_rd(EMMC_IDSTS64);
++		if ((rint & INT_ERRORS) || (ids & (IDSTS_FBE | IDSTS_DU | IDSTS_CES))) {
++			printf("A5XELTE eMMC: DMA CMD18 error lba=%u n=%u rint=%x idsts=%x status=%x\n",
++			    lba, nsect, rint, ids, emmc_rd(EMMC_STATUS));
++			error = EIO;
++			goto out;
++		}
++		if ((rint & INT_DATA_OVER) && (rint & INT_CMD_DONE)) {
++			break;
++		}
++		if (mach_absolute_time() > deadline) {
++			printf("A5XELTE eMMC: DMA CMD18 timeout lba=%u n=%u rint=%x idsts=%x bytes=%u/%u\n",
++			    lba, nsect, rint, ids, emmc_rd(EMMC_TBBCNT), bytes);
++			error = ETIMEDOUT;
++			goto out;
++		}
++		/* The engine needs no CPU: after a short spin, let other threads run. */
++		if (i >= 32 && emmc_dma_sleep_us) {
++			delay((int)emmc_dma_sleep_us);
++		}
++	}
++	/* The card side is done; the engine is done once it has closed every descriptor. */
++	error = emmc_dma_wait_closed(ndesc, lba, nsect);
++	if (!error) {
++		/* The auto-stop CMD12 is still in flight (R1b): let it finish. */
++		error = emmc_wait_not_busy();
++	}
++out:
++	emmc_dma_stop();
++	emmc_wr(EMMC_FIFOTH, fifoth);
++	emmc_wr(EMMC_RINTSTS, 0xffffffffu);
++	emmc_wr(EMMC_INTMASK, ints);
++	if (error) {
++		return error;
++	}
++	/* Drop any line the CPU fetched while the engine was writing. */
++	flush_dcache((vm_offset_t)emmc_dma_buf, bytes, 0);
++	if (out) {
++		memcpy(out, emmc_dma_buf, bytes);
++	}
++	return 0;
++}
++
++/* Read nsect (<= EMMC_RUN_LIMIT) consecutive sectors by PIO. Never worse than the single-sector
++ * path: with emmcfast off, or after any CMD18 failure, it falls back to it sector by sector. */
++static int
++emmc_read_sectors_pio(uint32_t lba, uint32_t nsect, uint8_t *out)
+ {
+ 	int error;
+ 
+@@ -412,6 +720,53 @@ emmc_read_sectors(uint32_t lba, uint32_t nsect, uint8_t *out)
+ 	return 0;
+ }
+ 
++/* Compare DMA data with a PIO read of the same sectors: 0, EILSEQ (different) or a PIO error. */
++static int
++emmc_dma_compare_pio(uint32_t lba, uint32_t nsect, const uint8_t *data)
++{
++	for (uint32_t i = 0; i < nsect; i += EMMC_DMA_CHECK) {
++		uint32_t n = MIN(nsect - i, EMMC_DMA_CHECK);
++		int error = emmc_read_sectors_pio(lba + i, n, emmc_dma_check);
++		if (error) {
++			return error;
++		}
++		if (memcmp(emmc_dma_check, data + (size_t)i * 512u, (size_t)n * 512u)) {
++			printf("A5XELTE eMMC: DMA data differs from PIO at lba=%u (+%u of %u)\n",
++			    lba + i, i, nsect);
++			return EILSEQ;
++		}
++	}
++	return 0;
++}
++
++/* Read nsect (<= EMMC_RUN_LIMIT) consecutive sectors: DMA when it is on, PIO otherwise. */
++static int
++emmc_read_sectors(uint32_t lba, uint32_t nsect, uint8_t *out)
++{
++	if (emmc_dma) {
++		int error = emmc_read_sectors_dma_once(lba, nsect, out);
++		if (!error && emmc_dma_verify) {
++			emmc_dma_verify--;
++			error = emmc_dma_compare_pio(lba, nsect, out);
++		}
++		if (!error) {
++			return 0;
++		}
++		if (error == EILSEQ) {
++			emmc_dma = false;
++			printf("A5XELTE eMMC: DMA reads off (data mismatch), back to PIO\n");
++		} else {
++			emmc_abort_transfer();
++			if (++emmc_dma_errors >= 3) {
++				emmc_dma = false;
++				printf("A5XELTE eMMC: DMA reads off after %u errors, back to PIO\n",
++				    emmc_dma_errors);
++			}
++		}
++	}
++	return emmc_read_sectors_pio(lba, nsect, out);
++}
++
+ /* emmcroot=FILE state (see the comment at the top). */
+ #define EMMC_FILE_HDR_SECTORS 128u
+ #define EMMC_FILE_HDR_BYTES   (EMMC_FILE_HDR_SECTORS * 512u)
+@@ -1087,6 +1442,90 @@ emmc_parse_tuning(void)
+ 	}
+ 	(void)PE_parse_boot_argn("emmcstats", &stats, sizeof(stats));
+ 	emmc_stats = stats != 0;
++
++	uint32_t dma = 0, verify = 0, sleep_us = 0, smu = 1;
++	if (PE_parse_boot_argn("emmcdma", &dma, sizeof(dma)) && dma) {
++		emmc_dma_wanted = true;
++		emmc_fast = true; /* PIO fallback and the self-test use CMD18 too */
++	}
++	if (PE_parse_boot_argn("emmcdmaverify", &verify, sizeof(verify))) {
++		emmc_dma_verify = verify;
++	}
++	if (PE_parse_boot_argn("emmcdmasleep", &sleep_us, sizeof(sleep_us)) && sleep_us <= 10000) {
++		emmc_dma_sleep_us = sleep_us;
++	}
++	if (PE_parse_boot_argn("emmcdmasmu", &smu, sizeof(smu))) {
++		emmc_dma_smu = smu != 0;
++	}
++}
++
++/*
++ * emmcdma=1: check the host, the buffer addresses and the SMU, then read the same root
++ * sectors with DMA and with PIO (runs of 7, 9 and up to 256 sectors, at two places) before
++ * turning DMA on. Called once on the root path, before anything else uses the host.
++ */
++static void
++emmc_dma_setup(void)
++{
++	static const uint32_t sizes[3] = { 7, 9, EMMC_RUN_LIMIT };
++	uint32_t hcon, mps, lba, contig, runs = 0;
++	uint64_t where[2] = { 0, emmc_nsectors / 3u };
++	const uint32_t open_bits = MPSCTRL_VALID | MPSCTRL_NS_READ | MPSCTRL_NS_WRITE;
++
++	if (!emmc_dma_wanted || emmc_dma) {
++		return;
++	}
++	hcon = emmc_rd(EMMC_HCON);
++	mps = emmc_rd(EMMC_MPSCTRL0);
++	printf("A5XELTE eMMC: DMA host ctrl=%x bmod=%x fifoth=%x idsts=%x/%x dbaddr=%x:%08x "
++	    "mps=%x/%x/%x\n", emmc_rd(EMMC_CTRL), emmc_rd(EMMC_BMOD), emmc_rd(EMMC_FIFOTH),
++	    emmc_rd(EMMC_IDSTS64), emmc_rd(EMMC_IDINTEN64), emmc_rd(EMMC_DBADDRU), emmc_rd(EMMC_DBADDRL),
++	    emmc_rd(EMMC_MPSBEGIN0), emmc_rd(EMMC_MPSEND0), mps);
++	if (!(hcon & HCON_ADDR64) || ((hcon >> 7) & 7u) != 2u) {
++		printf("A5XELTE eMMC: not a 64-bit IDMAC host (hcon=%x); DMA stays off\n", hcon);
++		return;
++	}
++	if (!emmc_dma_addresses()) {
++		printf("A5XELTE eMMC: DMA stays off\n");
++		return;
++	}
++	if ((mps & open_bits) != open_bits) {
++		if (!emmc_dma_smu) {
++			printf("A5XELTE eMMC: SMU closed (mps=%x) and emmcdmasmu=0; DMA stays off\n", mps);
++			return;
++		}
++		/* dw_mci_exynos_config_smu() */
++		emmc_wr(EMMC_MPSBEGIN0, 0);
++		emmc_wr(EMMC_MPSEND0, 0xffffffffu);
++		emmc_wr(EMMC_MPSCTRL0, MPSCTRL_S_WRITE | MPSCTRL_NS_READ | MPSCTRL_VALID |
++		    MPSCTRL_NS_WRITE);
++		printf("A5XELTE eMMC: SMU set like Linux (mps %x -> %x)\n", mps,
++		    emmc_rd(EMMC_MPSCTRL0));
++	}
++	for (unsigned w = 0; w < 2; w++) {
++		for (unsigned k = 0; k < 3; k++) {
++			int error = emmc_map_sector(where[w], &lba, &contig);
++			uint32_t n = MIN(sizes[k], contig);
++			if (!error) {
++				memset(emmc_dma_buf, 0xa5, (size_t)n * 512u);
++				error = emmc_read_sectors_dma_once(lba, n, NULL);
++				if (error) {
++					emmc_abort_transfer();
++				} else {
++					error = emmc_dma_compare_pio(lba, n, emmc_dma_buf);
++				}
++			}
++			if (error) {
++				printf("A5XELTE eMMC: DMA self-test lba=%u n=%u failed (%d); DMA stays off\n",
++				    lba, n, error);
++				return;
++			}
++			runs++;
++		}
++	}
++	emmc_dma = true;
++	printf("A5XELTE eMMC: DMA reads on: self-test %u runs ok, verify %u, sleep %u us\n",
++	    runs, emmc_dma_verify, emmc_dma_sleep_us);
+ }
+ 
+ void
+@@ -1491,6 +1930,9 @@ a5xelte_emmc_rootdev(dev_t *dev)
+ 		if (error) {
+ 			return error;
+ 		}
++		lck_mtx_lock(&a5xelte_emmc_lock);
++		emmc_dma_setup();
++		lck_mtx_unlock(&a5xelte_emmc_lock);
+ 		int bmajor = bdevsw_add(-1, &emmc_bdevsw);
+ 		if (bmajor < 0) {
+ 			return ENXIO;
+@@ -1505,7 +1947,8 @@ a5xelte_emmc_rootdev(dev_t *dev)
+ 		emmc_ready = true;
+ 		printf("A5XELTE eMMC: /dev/emmcroot0 ready, GPT %s %s; reads %s, writes %s, run %u\n",
+ 		    emmc_partition_name, emmc_writable ? "writable" : "read-only",
+-		    emmc_fast ? "multi-block" : "single", emmc_fastw ? "multi-block" : "single",
++		    emmc_dma ? "DMA" : emmc_fast ? "multi-block" : "single",
++		    emmc_fastw ? "multi-block" : "single",
+ 		    emmc_run);
+ 		emmc_log_start();
+ 	}

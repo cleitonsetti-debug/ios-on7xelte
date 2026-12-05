@@ -157,3 +157,34 @@ at 368,1469 ... up at 262,24 edge`), followed by animations at up to 24 fps.
 The userland is an iPhone 8 Plus: its lock screen opens with the Home button, which the M10 does
 not have. `m10homekey=1|2` (with `j7home=0`) reports Volume Up or Volume Down as Home.
 
+
+## DMA reads (patch 0907)
+
+With patch 0905 the M10 reaches the lock screen in about 3 minutes, and the I/O statistics show
+the storage is still the bottleneck: reads run at about 15 MB/s, and the eMMC is busy 65 to 98 %
+of each 10 s window (`io rd 3485 cmd 145560 KiB 9509 ms`). That is the polled PIO loop: the CPU
+reads the FIFO 32 bits at a time and the host stops the card clock when it falls behind (HTO).
+
+`emmcdma=1` (opt-in; it also turns `emmcfast` on) moves CMD18 reads to the host's own DMA engine
+(IDMAC). The host reports 64-bit descriptors (HCON bit 27) and U-Boot hands it over in IDMAC mode
+(`ctrl=2000000`), so the DMA path and the SMU in front of it already work. The sequence follows
+Linux dw_mmc (`idmac_init`, `prepare_desc`, `start_dma`, `stop_dma`) and dw_mmc-exynos
+(exynos7870 SMU):
+
+- a static 128 KiB bounce buffer and 32 chained descriptors (one per 4 KiB, FD on the first, LD
+  on the last); physical addresses from `ml_vtophys`, checked page by page;
+- clean+invalidate of the descriptors and the buffer before the transfer, invalidate after it;
+- `IDINTEN` stays 0 (no interrupt reaches XNU); completion is DTO + CMD_DONE on the card side and
+  every descriptor closed (OWN cleared) on the engine side;
+- FIFOTH is set like Linux `dw_mci_adjust_fifoth()` (burst 32, RX 31, TX 32) for the transfer
+  and restored afterwards; writes stay PIO;
+- the SMU is only written (Linux values) if it is not already open (`emmcdmasmu=0` refuses);
+- before switching on, a self-test reads runs of 7, 9 and 256 sectors at two places of the root
+  with DMA and with PIO and compares them; the first `emmcdmaverify=N` runs (default 16) are
+  compared again; a DMA error falls back to PIO for that request, a mismatch or three errors
+  turn DMA off; `emmcdmasleep=us` (default 50) sleeps between completion polls.
+
+Off-device the real driver runs against a register-level model of the host and the IDMAC with a
+write-back cache model: 400 random strategy reads match the disk (physical addresses above
+4 GiB, so des5/des7 matter), and removing any one of the cache operations makes the self-test
+fail. Injected DU, card errors, hangs, stuck OWN bits and data corruption all end in correct data.
